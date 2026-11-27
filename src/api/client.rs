@@ -2,10 +2,10 @@ use crate::api::srp::SrpProofs;
 use crate::config::WireguardConfig;
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, CONTENT_TYPE};
 use serde::Deserialize;
-use x25519_dalek::{PublicKey, StaticSecret};
 
-const PROTON_API_BASE: &str = "https://account.proton.me/api";
-const APP_VERSION: &str = "Other";
+const PROTON_API_BASE: &str = "https://vpn-api.proton.me";
+const APP_VERSION: &str = "linux-vpn@4.19.1";
+const USER_AGENT: &str = "ProtonVPN/4.19.1 (Linux; Ubuntu)";
 
 #[derive(Debug, Deserialize)]
 pub struct AuthInfoResponse {
@@ -107,7 +107,8 @@ impl ProtonApiClient {
     pub fn new() -> Self {
         let mut headers = HeaderMap::new();
         headers.insert("x-pm-appversion", HeaderValue::from_static(APP_VERSION));
-        headers.insert(ACCEPT, HeaderValue::from_static("application/vnd.protonmail.v1+json"));
+        headers.insert(reqwest::header::USER_AGENT, HeaderValue::from_static(USER_AGENT));
+        headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
 
         let http = reqwest::Client::builder()
@@ -119,7 +120,7 @@ impl ProtonApiClient {
     }
 
     pub async fn fetch_auth_info(&self, username: &str) -> Result<AuthInfoResponse, String> {
-        let url = format!("{}/auth/v4/info", PROTON_API_BASE);
+        let url = format!("{}/auth/info", PROTON_API_BASE);
         let payload = serde_json::json!({ "Username": username });
 
         let resp = self.http.post(&url)
@@ -147,7 +148,7 @@ impl ProtonApiClient {
         proofs: &SrpProofs,
         srp_session: &str,
     ) -> Result<AuthResponse, String> {
-        let url = format!("{}/auth/v4", PROTON_API_BASE);
+        let url = format!("{}/auth", PROTON_API_BASE);
         let payload = serde_json::json!({
             "Username": username,
             "ClientEphemeral": proofs.client_ephemeral_b64,
@@ -182,7 +183,7 @@ impl ProtonApiClient {
         access_token: &str,
         totp_code: &str,
     ) -> Result<AuthResponse, String> {
-        let url = format!("{}/auth/v4/2fa", PROTON_API_BASE);
+        let url = format!("{}/auth/2fa", PROTON_API_BASE);
         let payload = serde_json::json!({ "TwoFactorCode": totp_code });
 
         let resp = self.http.post(&url)
@@ -303,27 +304,58 @@ impl ProtonApiClient {
         Ok(candidates.remove(0))
     }
 
-    pub fn generate_wireguard_keypair() -> (String, String) {
-        let mut rng = rand::thread_rng();
-        let secret = StaticSecret::random_from_rng(&mut rng);
-        let public = PublicKey::from(&secret);
+    pub fn generate_proton_wireguard_keys() -> (String, String) {
+        use rand::RngCore;
+        use sha2::{Digest, Sha512};
 
-        let private_b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, secret.to_bytes());
-        let public_b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, public.as_bytes());
-        (private_b64, public_b64)
+        let mut seed = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut seed);
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
+        let pub_bytes = signing_key.verifying_key().to_bytes();
+
+        // Ed25519 SPKI DER prefix (RFC 8410)
+        let prefix: [u8; 12] = [0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00];
+        let mut der = Vec::with_capacity(44);
+        der.extend_from_slice(&prefix);
+        der.extend_from_slice(&pub_bytes);
+
+        let b64_der = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &der);
+        let mut pem = String::from("-----BEGIN PUBLIC KEY-----\n");
+        for chunk in b64_der.as_bytes().chunks(64) {
+            pem.push_str(std::str::from_utf8(chunk).unwrap_or_default());
+            pem.push('\n');
+        }
+        pem.push_str("-----END PUBLIC KEY-----\n");
+
+        // WireGuard private key = clamp(sha512(seed)[..32])
+        let h = Sha512::digest(&seed);
+        let mut wg_priv = [0u8; 32];
+        wg_priv.copy_from_slice(&h[0..32]);
+        wg_priv[0] &= 248;
+        wg_priv[31] &= 127;
+        wg_priv[31] |= 64;
+        let priv_b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &wg_priv);
+
+        (priv_b64, pem)
+    }
+
+    pub fn generate_wireguard_keypair() -> (String, String) {
+        Self::generate_proton_wireguard_keys()
     }
 
     pub async fn register_wireguard_key(
         &self,
         uid: &str,
         access_token: &str,
-        client_public_key: &str,
+        client_public_pem: &str,
+        device_name: &str,
     ) -> Result<CertificateResponse, String> {
         let url = format!("{}/vpn/v1/certificate", PROTON_API_BASE);
         let payload = serde_json::json!({
-            "ClientPublicKey": client_public_key,
-            "ClientPublicKeyMode": "EC",
-            "Mode": "session"
+            "ClientPublicKey": client_public_pem,
+            "Mode": "persistent",
+            "DeviceName": device_name,
+            "Duration": "365d"
         });
 
         let resp = self.http.post(&url)

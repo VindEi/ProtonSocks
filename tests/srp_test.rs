@@ -24,9 +24,10 @@ fn test_srp_password_hash() {
 #[test]
 fn test_srp_proof_generation() {
     let salt_b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &[1u8; 16]);
-    let server_ephemeral_b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &[2u8; 32]);
+    let server_ephemeral_b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &[2u8; 256]);
 
     let res = ProtonSrp::compute_proofs(
+        "testuser",
         "testpass",
         ProtonSrp::DEFAULT_MODULUS_HEX,
         &server_ephemeral_b64,

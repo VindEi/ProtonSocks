@@ -164,7 +164,7 @@ impl MenuPrompts {
         let srp_session = info.srp_session.unwrap_or_default();
         let version = info.version.unwrap_or(4);
 
-        let proofs = match ProtonSrp::compute_proofs(&password, &modulus, &server_ephemeral, &salt, version) {
+        let proofs = match ProtonSrp::compute_proofs(&username, &password, &modulus, &server_ephemeral, &salt, version) {
             Ok(p) => p,
             Err(e) => {
                 println!("{}", format!("SRP computation failed: {}", e).red());
@@ -220,8 +220,9 @@ impl MenuPrompts {
         };
 
         println!("{}", "Registering userspace WireGuard certificate...".cyan());
-        let (priv_key, pub_key) = ProtonApiClient::generate_wireguard_keypair();
-        let cert_resp = match client.register_wireguard_key(&uid, &access_token, &pub_key).await {
+        let (priv_key, client_pub_pem) = ProtonApiClient::generate_proton_wireguard_keys();
+        let device_name = format!("ProtonSocks-{}", country.to_lowercase());
+        let cert_resp = match client.register_wireguard_key(&uid, &access_token, &client_pub_pem, &device_name).await {
             Ok(c) => c,
             Err(e) => {
                 println!("{}", format!("Key registration failed: {}", e).red());
@@ -260,7 +261,7 @@ impl MenuPrompts {
             },
             wireguard: WireguardConfig {
                 private_key: priv_key,
-                public_key: pub_key,
+                public_key: String::new(),
                 client_ip: cert_resp.ip.unwrap_or_else(|| "10.2.0.2/32".to_string()),
                 dns: cert_resp.dns.unwrap_or_else(|| "10.2.0.1".to_string()),
                 server_name: best_server.name,

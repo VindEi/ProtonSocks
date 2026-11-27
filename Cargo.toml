@@ -24,6 +24,7 @@ sha2 = "0.10"
 base64 = "0.22"
 rand = "0.8"
 x25519-dalek = { version = "2.0", features = ["static_secrets"] }
+ed25519-dalek = { version = "2.1", default-features = false, features = ["std", "rand_core"] }
 num-bigint = "0.4"
 subtle = "2.5"
 
