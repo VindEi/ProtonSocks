@@ -1,4 +1,4 @@
-use crate::api::client::ProtonApiClient;
+use crate::api::client::{AuthError, ProtonApiClient};
 use crate::api::srp::ProtonSrp;
 use crate::benchmark::BenchmarkRunner;
 use crate::config::{AccountConfig, AuthTokens, DaemonSettings, WireguardConfig};
@@ -6,8 +6,12 @@ use crate::menu::views::MenuViews;
 use colored::Colorize;
 use inquire::{Confirm, CustomType, Password, Select, Text};
 use std::fs;
-use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Local cooldown written after Proton reports the account as limited.
+const AUTH_LOCK_FILE: &str = "auth-limited.json";
+const AUTH_LOCK_HOURS: u64 = 24;
 
 pub struct MenuPrompts {
     pub config_dir: PathBuf,
@@ -121,7 +125,14 @@ impl MenuPrompts {
                     uid: String::new(),
                 },
                 wireguard: wg,
-                created_at: SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs(),
+                created_at: SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0),
+                // A .conf account has no API session and no Proton-issued
+                // certificate expiry to track.
+                expires_at: None,
+                cert_refresh_at: None,
             };
 
             match account.save(&self.config_dir) {
@@ -146,70 +157,161 @@ impl MenuPrompts {
             Err(_) => return,
         };
 
+        // Never retry an account that Proton has already limited: each extra
+        // attempt is another failed login and can extend the restriction.
+        if let Some(remaining) = read_auth_lock(&self.config_dir, &username) {
+            println!(
+                "{}",
+                format!(
+                    "This account is under a Proton restriction for another ~{}h.",
+                    (remaining.as_secs() / 3600).max(1)
+                )
+                .red()
+                .bold()
+            );
+            println!(
+                "{}",
+                "Do not retry. Work around it with menu [2] -> 'WireGuard .conf file', which needs no login.".yellow()
+            );
+            println!(
+                "{}",
+                format!("Delete {} to clear this local cooldown.", AUTH_LOCK_FILE).yellow()
+            );
+            let _ = Text::new("Press Enter to continue...").prompt();
+            return;
+        }
+
+        println!("{}", "Resolving current Proton client version...".cyan());
+        let client = ProtonApiClient::new(&self.config_dir).await;
+        println!("{}", format!("Using {}", client.app_version).dimmed());
+
         println!("{}", "Connecting to Proton API & computing SRP-6a proofs...".cyan());
-        let client = ProtonApiClient::new();
 
         let info = match client.fetch_auth_info(&username).await {
             Ok(i) => i,
             Err(e) => {
-                println!("{}", format!("Auth info failed: {}", e).red());
+                report_auth_error(&self.config_dir, &username, &e);
                 let _ = Text::new("Press Enter to continue...").prompt();
                 return;
             }
         };
 
-        let modulus = info.modulus.unwrap_or_else(|| ProtonSrp::DEFAULT_MODULUS_HEX.to_string());
-        let server_ephemeral = info.server_ephemeral.unwrap_or_default();
-        let salt = info.salt.unwrap_or_default();
-        let srp_session = info.srp_session.unwrap_or_default();
+        let (Some(modulus), Some(server_ephemeral), Some(salt), Some(srp_session)) = (
+            info.modulus.clone(),
+            info.server_ephemeral.clone(),
+            info.salt.clone(),
+            info.srp_session.clone(),
+        ) else {
+            println!(
+                "{}",
+                "Proton did not return the SRP parameters. Refusing to guess them.".red()
+            );
+            let _ = Text::new("Press Enter to continue...").prompt();
+            return;
+        };
         let version = info.version.unwrap_or(4);
 
-        let proofs = match ProtonSrp::compute_proofs(&username, &password, &modulus, &server_ephemeral, &salt, version) {
-            Ok(p) => p,
-            Err(e) => {
-                println!("{}", format!("SRP computation failed: {}", e).red());
-                let _ = Text::new("Press Enter to continue...").prompt();
-                return;
-            }
-        };
-
-        let mut auth_resp = match client.authenticate(&username, &proofs, &srp_session).await {
-            Ok(r) => r,
-            Err(e) => {
-                println!("{}", format!("Login failed: {}", e).red());
-                println!("{}", "\nNote: If your account is temporarily limited or requires web CAPTCHA,".yellow());
-                println!("{}", "download your WireGuard configuration file (.conf) directly from:".yellow());
-                println!("{}", "  https://account.protonvpn.com/downloads".cyan().bold());
-                println!("{}", "and import it in seconds using Menu Option [2] -> 'WireGuard .conf file'".yellow());
-                let _ = Text::new("Press Enter to continue...").prompt();
-                return;
-            }
-        };
-
-        // Handle 2FA if required
-        if auth_resp.two_factor == Some(1) || auth_resp.code == 9001 {
-            let totp = match Text::new("Enter 6-digit 2FA code:").prompt() {
-                Ok(t) => t.trim().to_string(),
-                Err(_) => return,
-            };
-            let uid = auth_resp.uid.as_deref().unwrap_or_default();
-            let tok = auth_resp.access_token.as_deref().unwrap_or_default();
-            auth_resp = match client.submit_2fa(uid, tok, &totp).await {
-                Ok(r) => r,
-                Err(e) => {
-                    println!("{}", format!("2FA verification failed: {}", e).red());
+        // 2FA must be answered on the first /auth call for TOTP accounts.
+        let mut totp_code: Option<String> = None;
+        if let Some(two_factor) = &info.two_factor {
+            if two_factor.enabled == 1 {
+                if two_factor.totp != 1 {
+                    println!(
+                        "{}",
+                        "This account uses a 2FA method this client cannot complete (security key / FIDO)."
+                            .red()
+                    );
+                    println!("{}", "Import a WireGuard .conf instead.".yellow());
                     let _ = Text::new("Press Enter to continue...").prompt();
                     return;
                 }
-            };
+                match Text::new("Enter 6-digit 2FA code:").prompt() {
+                    Ok(code) => totp_code = Some(code.trim().to_string()),
+                    Err(_) => return,
+                }
+            }
         }
 
-        let uid = auth_resp.uid.unwrap_or_default();
-        let access_token = auth_resp.access_token.unwrap_or_default();
-        let refresh_token = auth_resp.refresh_token.unwrap_or_default();
+        let proofs = match ProtonSrp::compute_proofs(
+            &username,
+            &password,
+            &modulus,
+            &server_ephemeral,
+            &salt,
+            version,
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                println!("{}", format!("SRP computation failed: {}", e).red());
+                println!(
+                    "{}",
+                    "Refusing to submit a proof that the server would count as a failed login.".yellow()
+                );
+                let _ = Text::new("Press Enter to continue...").prompt();
+                return;
+            }
+        };
+
+        let mut auth_resp = match client
+            .authenticate(&username, &proofs, &srp_session, totp_code.as_deref())
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                report_auth_error(&self.config_dir, &username, &e);
+                let _ = Text::new("Press Enter to continue...").prompt();
+                return;
+            }
+        };
+
+        // Some accounts log in with a reduced scope and need the 2FA step to
+        // unlock the `vpn` scope.
+        if !auth_resp.has_scope("vpn") && auth_resp.has_scope("twofactor") {
+            let code = match totp_code.clone() {
+                Some(code) => code,
+                None => match Text::new("Enter 6-digit 2FA code:").prompt() {
+                    Ok(code) => code.trim().to_string(),
+                    Err(_) => return,
+                },
+            };
+            let uid = auth_resp.uid.clone().unwrap_or_default();
+            let token = auth_resp.access_token.clone().unwrap_or_default();
+            match client.submit_2fa(&uid, &token, &code).await {
+                Ok(upgraded) => {
+                    if !upgraded.scopes.is_empty() {
+                        auth_resp.scopes = upgraded.scopes;
+                    }
+                }
+                Err(e) => {
+                    report_auth_error(&self.config_dir, &username, &e);
+                    let _ = Text::new("Press Enter to continue...").prompt();
+                    return;
+                }
+            }
+        }
+
+        let uid = auth_resp.uid.clone().unwrap_or_default();
+        let access_token = auth_resp.access_token.clone().unwrap_or_default();
+        let refresh_token = auth_resp.refresh_token.clone().unwrap_or_default();
+
+        if uid.is_empty() || access_token.is_empty() {
+            println!("{}", "Proton returned no session tokens; aborting.".red());
+            let _ = Text::new("Press Enter to continue...").prompt();
+            return;
+        }
 
         println!("{}", "Detecting subscription tier and logical servers...".cyan());
-        let tier = client.get_user_tier(&uid, &access_token).await.unwrap_or(0);
+        let tier = match client.get_user_tier(&uid, &access_token).await {
+            Ok(t) => t,
+            Err(e) => {
+                println!("{}", format!("Could not read the account tier: {}", e).red());
+                println!(
+                    "{}",
+                    "If this persists the session is missing the 'vpn' scope — import a .conf instead.".yellow()
+                );
+                0
+            }
+        };
         let best_server = match client.get_best_logical_server(&uid, &access_token, &country, tier).await {
             Ok(s) => s,
             Err(e) => {
@@ -246,6 +348,18 @@ impl MenuPrompts {
         let server_endpoint = format!("{}:51820", server_physical.entry_ip);
         let server_pub_key = server_physical.public_key.unwrap_or_default();
 
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        // The certificate is what authorises this key on the VPN servers; the
+        // daemon re-issues it before it expires so the tunnel never drops.
+        let cert_refresh_at = cert_resp
+            .refresh_time
+            .or(cert_resp.expiration_time)
+            .and_then(|t| u64::try_from(t).ok());
+
         let id = format!("acc_{}_{}", accounts.len() + 1, country.to_lowercase());
         let new_account = AccountConfig {
             id: id.clone(),
@@ -261,14 +375,21 @@ impl MenuPrompts {
             },
             wireguard: WireguardConfig {
                 private_key: priv_key,
-                public_key: String::new(),
+                // Public key (PEM). Kept so the daemon can re-issue the
+                // certificate later without a new login.
+                public_key: client_pub_pem,
                 client_ip: cert_resp.ip.unwrap_or_else(|| "10.2.0.2/32".to_string()),
                 dns: cert_resp.dns.unwrap_or_else(|| "10.2.0.1".to_string()),
                 server_name: best_server.name,
                 server_public_key: server_pub_key,
                 server_endpoint,
             },
-            created_at: SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs(),
+            created_at: now,
+            expires_at: auth_resp
+                .expires_in
+                .and_then(|s| u64::try_from(s).ok())
+                .map(|s| now + s),
+            cert_refresh_at,
         };
 
         match new_account.save(&self.config_dir) {
@@ -544,5 +665,63 @@ impl MenuPrompts {
         }
 
         let _ = Text::new("Press Enter to continue...").prompt();
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct AuthLock {
+    account: String,
+    until: u64,
+}
+
+fn auth_lock_path(config_dir: &Path) -> PathBuf {
+    config_dir.join(AUTH_LOCK_FILE)
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Returns how long the local cooldown for this account still has to run.
+fn read_auth_lock(config_dir: &Path, username: &str) -> Option<Duration> {
+    let raw = fs::read_to_string(auth_lock_path(config_dir)).ok()?;
+    let lock: AuthLock = serde_json::from_str(&raw).ok()?;
+    if !lock.account.eq_ignore_ascii_case(username) {
+        return None;
+    }
+    let now = unix_now();
+    if lock.until > now {
+        Some(Duration::from_secs(lock.until - now))
+    } else {
+        None
+    }
+}
+
+fn write_auth_lock(config_dir: &Path, username: &str) {
+    let lock = AuthLock {
+        account: username.to_string(),
+        until: unix_now() + AUTH_LOCK_HOURS * 3600,
+    };
+    let _ = fs::create_dir_all(config_dir);
+    if let Ok(json) = serde_json::to_string_pretty(&lock) {
+        let _ = fs::write(auth_lock_path(config_dir), json);
+    }
+}
+
+fn report_auth_error(config_dir: &Path, username: &str, err: &AuthError) {
+    println!("{}", format!("Login failed: {}", err).red());
+    if err.is_account_limited() {
+        write_auth_lock(config_dir, username);
+        println!(
+            "{}",
+            format!(
+                "Recorded a {}-hour cooldown in {} so this client cannot keep hitting the API.",
+                AUTH_LOCK_HOURS, AUTH_LOCK_FILE
+            )
+            .yellow()
+        );
     }
 }

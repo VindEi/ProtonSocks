@@ -62,6 +62,8 @@ fn test_modular_account_lifecycle() {
             server_endpoint: "1.2.3.4:51820".to_string(),
         },
         created_at: 1700000000,
+        expires_at: Some(1700007200),
+        cert_refresh_at: Some(1701000000),
     };
 
     // Save
@@ -81,4 +83,38 @@ fn test_modular_account_lifecycle() {
     account.delete(config_dir).unwrap();
     let remaining = AccountConfig::load_all(config_dir);
     assert_eq!(remaining.len(), 0);
+}
+
+#[test]
+fn test_legacy_account_without_renewal_fields_still_loads() {
+    let dir = tempdir().unwrap();
+    let accounts_dir = dir.path().join("accounts");
+    std::fs::create_dir_all(&accounts_dir).unwrap();
+
+    // Account files written before automatic renewal existed.
+    let legacy = r#"{
+        "id": "acc_1_nl",
+        "label": "Proton-NL",
+        "username": "u",
+        "country": "NL",
+        "tier": 0,
+        "port": 25001,
+        "tokens": { "access_token": "a", "refresh_token": "r", "uid": "u" },
+        "wireguard": {
+            "private_key": "p",
+            "public_key": "",
+            "client_ip": "10.2.0.2/32",
+            "dns": "10.2.0.1",
+            "server_name": "NL#1",
+            "server_public_key": "s",
+            "server_endpoint": "1.2.3.4:51820"
+        },
+        "created_at": 1700000000
+    }"#;
+    std::fs::write(accounts_dir.join("acc_1_nl.json"), legacy).unwrap();
+
+    let all = AccountConfig::load_all(dir.path());
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].expires_at, None);
+    assert_eq!(all[0].cert_refresh_at, None);
 }

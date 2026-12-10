@@ -1,42 +1,258 @@
 use crate::api::srp::SrpProofs;
 use crate::config::WireguardConfig;
+use base64::Engine as _;
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, CONTENT_TYPE};
 use serde::Deserialize;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use subtle::ConstantTimeEq;
 
 const PROTON_API_BASE: &str = "https://vpn-api.proton.me";
-const APP_VERSION: &str = "linux-vpn@4.19.1";
-const USER_AGENT: &str = "ProtonVPN/4.19.1 (Linux; Ubuntu)";
+
+/// Proton rejects outdated clients and treats an unknown version string as a
+/// suspicious fingerprint, so the version is resolved at startup the same way
+/// the official GTK client advertises it.
+const VERSIONS_URL: &str =
+    "https://raw.githubusercontent.com/ProtonVPN/proton-vpn-gtk-app/stable/versions.yml";
+
+/// Used only when neither the local cache nor the network is reachable.
+const FALLBACK_VERSION: &str = "4.21.0";
+const APP_VERSION_TTL: u64 = 24 * 3600;
+const APP_VERSION_FILE: &str = "appversion.json";
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Deserialize, serde::Serialize)]
+struct CachedVersion {
+    ts: u64,
+    version: String,
+}
+
+fn app_version_path(config_dir: &Path) -> PathBuf {
+    config_dir.join(APP_VERSION_FILE)
+}
+
+fn read_cached_version(config_dir: &Path) -> Option<CachedVersion> {
+    let raw = std::fs::read_to_string(app_version_path(config_dir)).ok()?;
+    let cached: CachedVersion = serde_json::from_str(&raw).ok()?;
+    if cached.version.trim().is_empty() {
+        None
+    } else {
+        Some(cached)
+    }
+}
+
+fn write_cached_version(config_dir: &Path, version: &str) {
+    let _ = std::fs::create_dir_all(config_dir);
+    let payload = serde_json::json!({ "ts": now_secs(), "version": version });
+    let _ = std::fs::write(app_version_path(config_dir), payload.to_string());
+}
+
+/// Pulls the newest version number out of ProtonVPN's `versions.yml`
+/// (the file lists releases newest first).
+pub fn parse_app_version(body: &str) -> Option<String> {
+    body.lines()
+        .find_map(|line| line.trim().strip_prefix("version:").map(str::trim))
+        .map(str::to_string)
+        .filter(|v| v.chars().next().is_some_and(|c| c.is_ascii_digit()))
+}
+
+/// Resolve the Proton client version: fresh cache -> upstream -> stale cache ->
+/// compiled-in fallback.
+pub async fn resolve_proton_version(config_dir: &Path) -> String {
+    let cached = read_cached_version(config_dir);
+    if let Some(c) = &cached {
+        if now_secs().saturating_sub(c.ts) < APP_VERSION_TTL {
+            return c.version.clone();
+        }
+    }
+
+    let fetched = async {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .ok()?;
+        let body = http.get(VERSIONS_URL).send().await.ok()?.text().await.ok()?;
+        parse_app_version(&body)
+    }
+    .await;
+
+    if let Some(version) = fetched {
+        write_cached_version(config_dir, &version);
+        return version;
+    }
+
+    cached
+        .map(|c| c.version)
+        .unwrap_or_else(|| FALLBACK_VERSION.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+/// Why a Proton authentication call failed. Callers must distinguish these:
+/// retrying an `AccountLimited` account is exactly what keeps it locked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthErrorKind {
+    /// 2028: Proton temporarily limited the account itself.
+    AccountLimited,
+    /// 9001: CAPTCHA / human verification required (NOT two-factor auth).
+    HumanVerification,
+    /// 10013: legacy two-password account.
+    LegacyTwoPassword,
+    /// 5003: client version rejected.
+    StaleClient,
+    /// 8001 / 8002: wrong password or a wrong SRP proof.
+    InvalidCredentials,
+    /// The SRP server proof did not match: wrong parameters or tampering.
+    ServerProofMismatch,
+    /// Anything else, including transport/parse failures.
+    Protocol,
+}
+
+#[derive(Debug)]
+pub struct AuthError {
+    pub kind: AuthErrorKind,
+    pub code: i32,
+    pub message: String,
+}
+
+impl AuthError {
+    pub fn new(kind: AuthErrorKind, code: i32, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub fn is_account_limited(&self) -> bool {
+        self.kind == AuthErrorKind::AccountLimited
+    }
+
+    fn from_code(code: i32, error: Option<String>) -> Self {
+        let kind = match code {
+            2028 => AuthErrorKind::AccountLimited,
+            9001 => AuthErrorKind::HumanVerification,
+            10013 => AuthErrorKind::LegacyTwoPassword,
+            5003 => AuthErrorKind::StaleClient,
+            8001 | 8002 => AuthErrorKind::InvalidCredentials,
+            _ => AuthErrorKind::Protocol,
+        };
+        Self::new(kind, code, error.unwrap_or_else(|| "no message".to_string()))
+    }
+}
+
+impl fmt::Display for AuthError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let hint = match self.kind {
+            AuthErrorKind::AccountLimited => {
+                "Proton has temporarily limited this account.\n  \
+                 Do NOT retry: every additional attempt can extend the restriction.\n  \
+                 Wait it out, or appeal at https://proton.me/support/appeal-abuse\n  \
+                 In the meantime use menu [2] -> 'WireGuard .conf file', which needs no login."
+            }
+            AuthErrorKind::HumanVerification => {
+                "Proton wants a CAPTCHA for this login (code 9001 is human verification, not 2FA).\n  \
+                 It does not trust this network/IP. Try signing in once in a browser on this\n  \
+                 machine, use a residential IP, or import a WireGuard .conf instead."
+            }
+            AuthErrorKind::LegacyTwoPassword => {
+                "This is a legacy two-password account.\n  \
+                 Switch it to single-password mode at account.proton.me, or import a .conf."
+            }
+            AuthErrorKind::StaleClient => {
+                "Proton rejected this client version as too old.\n  \
+                 The version is fetched at startup; check your network and retry."
+            }
+            AuthErrorKind::InvalidCredentials => {
+                "Proton rejected the SRP proof: wrong password, or the SRP parameters did not match.\n  \
+                 If the password is definitely correct, do not keep retrying — import a .conf instead."
+            }
+            AuthErrorKind::ServerProofMismatch => {
+                "The SRP server proof did not match, so the exchange was aborted.\n  \
+                 This means a wrong modulus or a tampered response — never retry blindly."
+            }
+            AuthErrorKind::Protocol => "Proton returned an unexpected response.",
+        };
+
+        if self.code == 0 {
+            write!(f, "{}", self.message)?;
+        } else {
+            write!(f, "Proton API error (Code {}): {}", self.code, self.message)?;
+        }
+        write!(f, "\n  {}", hint)
+    }
+}
+
+impl std::error::Error for AuthError {}
+
+// ---------------------------------------------------------------------------
+// Wire types
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+pub struct TwoFactorInfo {
+    #[serde(rename = "Enabled", default)]
+    pub enabled: u8,
+    #[serde(rename = "TOTP", default)]
+    pub totp: u8,
+}
 
 #[derive(Debug, Deserialize)]
 pub struct AuthInfoResponse {
     #[serde(rename = "Code")]
     pub code: i32,
-    #[serde(rename = "Modulus")]
+    #[serde(rename = "Error", default)]
+    pub error: Option<String>,
+    #[serde(rename = "Modulus", default)]
     pub modulus: Option<String>,
-    #[serde(rename = "ServerEphemeral")]
+    #[serde(rename = "ServerEphemeral", default)]
     pub server_ephemeral: Option<String>,
-    #[serde(rename = "Salt")]
+    #[serde(rename = "Salt", default)]
     pub salt: Option<String>,
-    #[serde(rename = "SRPSession")]
+    #[serde(rename = "SRPSession", default)]
     pub srp_session: Option<String>,
-    #[serde(rename = "Version")]
+    #[serde(rename = "Version", default)]
     pub version: Option<u8>,
+    /// Present on recent API versions; tells us up front whether a TOTP code
+    /// must be sent with the very first `/auth` request.
+    #[serde(rename = "2FA", default)]
+    pub two_factor: Option<TwoFactorInfo>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct AuthResponse {
     #[serde(rename = "Code")]
     pub code: i32,
-    #[serde(rename = "Error")]
+    #[serde(rename = "Error", default)]
     pub error: Option<String>,
-    #[serde(rename = "UID")]
+    #[serde(rename = "UID", default)]
     pub uid: Option<String>,
-    #[serde(rename = "AccessToken")]
+    #[serde(rename = "AccessToken", default)]
     pub access_token: Option<String>,
-    #[serde(rename = "RefreshToken")]
+    #[serde(rename = "RefreshToken", default)]
     pub refresh_token: Option<String>,
-    #[serde(rename = "TwoFactor")]
-    pub two_factor: Option<i32>,
+    #[serde(rename = "Scopes", default)]
+    pub scopes: Vec<String>,
+    #[serde(rename = "ServerProof", default)]
+    pub server_proof: Option<String>,
+    /// Lifetime of `AccessToken`, in seconds (Proton sends ~7200).
+    #[serde(rename = "ExpiresIn", default)]
+    pub expires_in: Option<i64>,
+}
+
+impl AuthResponse {
+    pub fn has_scope(&self, scope: &str) -> bool {
+        self.scopes.iter().any(|s| s == scope)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -97,17 +313,38 @@ pub struct CertificateResponse {
     pub ip: Option<String>,
     #[serde(rename = "DNS", default)]
     pub dns: Option<String>,
+    /// Unix timestamps, in seconds.
+    #[serde(rename = "ExpirationTime", default)]
+    pub expiration_time: Option<i64>,
+    #[serde(rename = "RefreshTime", default)]
+    pub refresh_time: Option<i64>,
 }
 
 pub struct ProtonApiClient {
     http: reqwest::Client,
+    /// `linux-vpn@x.y.z` form, sent as `x-pm-appversion`.
+    pub app_version: String,
 }
 
 impl ProtonApiClient {
-    pub fn new() -> Self {
+    /// Builds a client with a current Proton VPN app version.
+    pub async fn new(config_dir: &Path) -> Self {
+        let version = resolve_proton_version(config_dir).await;
+        Self::with_version(&version)
+    }
+
+    /// Builds a client pinned to a specific version (tests / offline use).
+    pub fn with_version(version: &str) -> Self {
+        let app_version = format!("linux-vpn@{}", version);
+        let user_agent = format!("ProtonVPN/{} (Linux; Ubuntu)", version);
+
         let mut headers = HeaderMap::new();
-        headers.insert("x-pm-appversion", HeaderValue::from_static(APP_VERSION));
-        headers.insert(reqwest::header::USER_AGENT, HeaderValue::from_static(USER_AGENT));
+        if let Ok(v) = HeaderValue::try_from(app_version.as_str()) {
+            headers.insert("x-pm-appversion", v);
+        }
+        if let Ok(v) = HeaderValue::try_from(user_agent.as_str()) {
+            headers.insert(reqwest::header::USER_AGENT, v);
+        }
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
 
@@ -116,101 +353,239 @@ impl ProtonApiClient {
             .build()
             .unwrap_or_default();
 
-        Self { http }
+        Self {
+            http,
+            app_version,
+        }
     }
 
-    pub async fn fetch_auth_info(&self, username: &str) -> Result<AuthInfoResponse, String> {
+    // -- authentication -----------------------------------------------------
+
+    /// `/auth/info`: SRP parameters plus the account's 2FA capabilities.
+    pub async fn fetch_auth_info(&self, username: &str) -> Result<AuthInfoResponse, AuthError> {
         let url = format!("{}/auth/info", PROTON_API_BASE);
         let payload = serde_json::json!({ "Username": username });
 
-        let resp = self.http.post(&url)
+        let resp = self
+            .http
+            .post(&url)
             .json(&payload)
             .send()
             .await
-            .map_err(|e| format!("Failed to request auth info: {}", e))?;
+            .map_err(|e| {
+                AuthError::new(
+                    AuthErrorKind::Protocol,
+                    0,
+                    format!("could not reach Proton /auth/info: {}", e),
+                )
+            })?;
 
         let status = resp.status();
-        let body = resp.text().await.map_err(|e| format!("Failed to read auth info body: {}", e))?;
+        let body = resp.text().await.map_err(|e| {
+            AuthError::new(
+                AuthErrorKind::Protocol,
+                0,
+                format!("could not read /auth/info body: {}", e),
+            )
+        })?;
 
-        let info: AuthInfoResponse = serde_json::from_str(&body)
-            .map_err(|e| format!("Failed to parse auth info response (HTTP {}): {}. Body: {}", status, e, body))?;
+        let info: AuthInfoResponse = serde_json::from_str(&body).map_err(|e| {
+            AuthError::new(
+                AuthErrorKind::Protocol,
+                0,
+                format!(
+                    "/auth/info returned HTTP {} but no usable JSON: {}",
+                    status, e
+                ),
+            )
+        })?;
 
         if info.code != 1000 {
-            return Err(format!("Proton auth info rejected (Code {})", info.code));
+            return Err(AuthError::from_code(info.code, info.error.clone()));
         }
 
         Ok(info)
     }
 
+    /// `/auth`: submit the SRP proofs (and the TOTP code when the account has
+    /// TOTP 2FA enabled).
     pub async fn authenticate(
         &self,
         username: &str,
         proofs: &SrpProofs,
         srp_session: &str,
-    ) -> Result<AuthResponse, String> {
+        two_factor_code: Option<&str>,
+    ) -> Result<AuthResponse, AuthError> {
         let url = format!("{}/auth", PROTON_API_BASE);
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "Username": username,
             "ClientEphemeral": proofs.client_ephemeral_b64,
             "ClientProof": proofs.client_proof_b64,
             "SRPSession": srp_session,
         });
+        if let Some(code) = two_factor_code {
+            payload["TwoFactorCode"] = serde_json::Value::String(code.to_string());
+        }
 
-        let resp = self.http.post(&url)
+        let resp = self
+            .http
+            .post(&url)
             .json(&payload)
             .send()
             .await
-            .map_err(|e| format!("Failed to submit authentication: {}", e))?;
+            .map_err(|e| {
+                AuthError::new(
+                    AuthErrorKind::Protocol,
+                    0,
+                    format!("could not submit /auth: {}", e),
+                )
+            })?;
 
         let status = resp.status();
-        let body = resp.text().await.map_err(|e| format!("Failed to read auth response body: {}", e))?;
+        let body = resp.text().await.map_err(|e| {
+            AuthError::new(
+                AuthErrorKind::Protocol,
+                0,
+                format!("could not read /auth body: {}", e),
+            )
+        })?;
 
-        let auth_resp: AuthResponse = serde_json::from_str(&body)
-            .map_err(|e| format!("Failed to parse auth response (HTTP {}): {}. Body: {}", status, e, body))?;
+        let auth_resp: AuthResponse = serde_json::from_str(&body).map_err(|e| {
+            AuthError::new(
+                AuthErrorKind::Protocol,
+                0,
+                format!("/auth returned HTTP {} but no usable JSON: {}", status, e),
+            )
+        })?;
 
-        // Code 1000 is success, Code 9001 / TwoFactor==1 is 2FA challenge
-        if auth_resp.code != 1000 && auth_resp.two_factor != Some(1) && auth_resp.code != 9001 {
-            let err_msg = auth_resp.error.unwrap_or_else(|| format!("Login rejected with code {}", auth_resp.code));
-            return Err(format!("Proton authentication error (Code {}): {}", auth_resp.code, err_msg));
+        if auth_resp.code != 1000 {
+            return Err(AuthError::from_code(auth_resp.code, auth_resp.error.clone()));
         }
 
+        verify_server_proof(&auth_resp, proofs)?;
         Ok(auth_resp)
     }
 
+    /// `/auth/2fa`: upgrade a limited-scope session with a TOTP code.
     pub async fn submit_2fa(
         &self,
         uid: &str,
         access_token: &str,
         totp_code: &str,
-    ) -> Result<AuthResponse, String> {
+    ) -> Result<AuthResponse, AuthError> {
         let url = format!("{}/auth/2fa", PROTON_API_BASE);
         let payload = serde_json::json!({ "TwoFactorCode": totp_code });
 
-        let resp = self.http.post(&url)
+        let resp = self
+            .http
+            .post(&url)
             .header("x-pm-uid", uid)
             .bearer_auth(access_token)
             .json(&payload)
             .send()
             .await
-            .map_err(|e| format!("Failed to submit 2FA: {}", e))?;
+            .map_err(|e| {
+                AuthError::new(
+                    AuthErrorKind::Protocol,
+                    0,
+                    format!("could not submit /auth/2fa: {}", e),
+                )
+            })?;
 
         let status = resp.status();
-        let body = resp.text().await.map_err(|e| format!("Failed to read 2FA response body: {}", e))?;
+        let body = resp.text().await.map_err(|e| {
+            AuthError::new(
+                AuthErrorKind::Protocol,
+                0,
+                format!("could not read /auth/2fa body: {}", e),
+            )
+        })?;
 
-        let auth_resp: AuthResponse = serde_json::from_str(&body)
-            .map_err(|e| format!("Failed to parse 2FA response (HTTP {}): {}. Body: {}", status, e, body))?;
+        let auth_resp: AuthResponse = serde_json::from_str(&body).map_err(|e| {
+            AuthError::new(
+                AuthErrorKind::Protocol,
+                0,
+                format!(
+                    "/auth/2fa returned HTTP {} but no usable JSON: {}",
+                    status, e
+                ),
+            )
+        })?;
 
         if auth_resp.code != 1000 {
-            let err_msg = auth_resp.error.unwrap_or_else(|| format!("2FA rejected with code {}", auth_resp.code));
-            return Err(format!("Proton 2FA error (Code {}): {}", auth_resp.code, err_msg));
+            let mut err = AuthError::from_code(auth_resp.code, auth_resp.error.clone());
+            // On this endpoint 8002 specifically means a bad TOTP code.
+            if auth_resp.code == 8002 {
+                err = AuthError::new(
+                    AuthErrorKind::InvalidCredentials,
+                    8002,
+                    "incorrect or expired 2FA code",
+                );
+            }
+            return Err(err);
         }
 
         Ok(auth_resp)
     }
 
+    /// `/auth/refresh`: rotates the access/refresh token pair using the stored
+    /// refresh token as the bearer credential. No password, no SRP, no login.
+    pub async fn refresh_session(
+        &self,
+        uid: &str,
+        refresh_token: &str,
+    ) -> Result<AuthResponse, AuthError> {
+        let url = format!("{}/auth/refresh", PROTON_API_BASE);
+        let resp = self
+            .http
+            .post(&url)
+            .header("x-pm-uid", uid)
+            .bearer_auth(refresh_token)
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .map_err(|e| {
+                AuthError::new(
+                    AuthErrorKind::Protocol,
+                    0,
+                    format!("could not reach Proton /auth/refresh: {}", e),
+                )
+            })?;
+
+        let status = resp.status();
+        let body = resp.text().await.map_err(|e| {
+            AuthError::new(
+                AuthErrorKind::Protocol,
+                0,
+                format!("could not read /auth/refresh body: {}", e),
+            )
+        })?;
+
+        let auth_resp: AuthResponse = serde_json::from_str(&body).map_err(|e| {
+            AuthError::new(
+                AuthErrorKind::Protocol,
+                0,
+                format!(
+                    "/auth/refresh returned HTTP {} but no usable JSON: {}",
+                    status, e
+                ),
+            )
+        })?;
+
+        if auth_resp.code != 1000 {
+            return Err(AuthError::from_code(auth_resp.code, auth_resp.error.clone()));
+        }
+
+        Ok(auth_resp)
+    }
+
+    // -- VPN data -----------------------------------------------------------
+
     pub async fn get_user_tier(&self, uid: &str, access_token: &str) -> Result<u8, String> {
         let url = format!("{}/vpn/v1/user", PROTON_API_BASE);
-        let resp = self.http.get(&url)
+        let resp = self
+            .http
+            .get(&url)
             .header("x-pm-uid", uid)
             .bearer_auth(access_token)
             .send()
@@ -218,17 +593,24 @@ impl ProtonApiClient {
             .map_err(|e| format!("Failed to fetch user tier: {}", e))?;
 
         let status = resp.status();
-        let body = resp.text().await.map_err(|e| format!("Failed to read user tier response: {}", e))?;
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| format!("Failed to read user tier response: {}", e))?;
 
         if !status.is_success() {
-            return Ok(0);
+            return Err(format!(
+                "Proton API /vpn/v1/user error (HTTP {}): {}",
+                status, body
+            ));
         }
 
-        let user_info: Result<VpnUserResponse, _> = serde_json::from_str(&body);
-        match user_info {
-            Ok(u) => Ok(u.vpn.and_then(|v| v.max_tier).unwrap_or(0)),
-            Err(_) => Ok(0),
-        }
+        let user_info: VpnUserResponse = serde_json::from_str(&body)
+            .map_err(|e| format!("Failed to parse user tier response: {}", e))?;
+        Ok(user_info
+            .vpn
+            .and_then(|v| v.max_tier)
+            .unwrap_or(0))
     }
 
     pub async fn get_best_logical_server(
@@ -240,7 +622,9 @@ impl ProtonApiClient {
     ) -> Result<LogicalServer, String> {
         let country_upper = target_country.trim().to_uppercase();
         let url = format!("{}/vpn/v1/logicals", PROTON_API_BASE);
-        let resp = self.http.get(&url)
+        let resp = self
+            .http
+            .get(&url)
             .header("x-pm-uid", uid)
             .bearer_auth(access_token)
             .query(&[("Country", country_upper.as_str())])
@@ -249,10 +633,16 @@ impl ProtonApiClient {
             .map_err(|e| format!("Failed to fetch logical servers: {}", e))?;
 
         let status = resp.status();
-        let body = resp.text().await.map_err(|e| format!("Failed to read logical servers response: {}", e))?;
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| format!("Failed to read logical servers response: {}", e))?;
 
         if !status.is_success() {
-            return Err(format!("Proton API server list error (HTTP {}): {}", status, body));
+            return Err(format!(
+                "Proton API server list error (HTTP {}): {}",
+                status, body
+            ));
         }
 
         #[derive(Deserialize)]
@@ -264,13 +654,17 @@ impl ProtonApiClient {
         let data: LogicalsWrapper = serde_json::from_str(&body)
             .map_err(|e| format!("Failed to parse logical servers: {}. Response: {}", e, body))?;
 
-        let mut candidates: Vec<LogicalServer> = data.logical_servers
+        let mut candidates: Vec<LogicalServer> = data
+            .logical_servers
             .into_iter()
             .filter(|s| {
                 s.exit_country.to_uppercase() == country_upper
                     && s.tier.unwrap_or(0) <= max_tier
                     && s.status.unwrap_or(1) == 1
-                    && s.servers.as_ref().map(|srv| !srv.is_empty()).unwrap_or(false)
+                    && s.servers
+                        .as_ref()
+                        .map(|srv| !srv.is_empty())
+                        .unwrap_or(false)
             })
             .collect();
 
@@ -283,14 +677,20 @@ impl ProtonApiClient {
                 .filter(|s| {
                     s.exit_country.to_uppercase() == country_upper
                         && s.status.unwrap_or(1) == 1
-                        && s.servers.as_ref().map(|srv| !srv.is_empty()).unwrap_or(false)
+                        && s.servers
+                            .as_ref()
+                            .map(|srv| !srv.is_empty())
+                            .unwrap_or(false)
                 })
                 .collect();
 
             if !any_country.is_empty() {
                 candidates = any_country;
             } else {
-                return Err(format!("No available Proton servers found for country {}", target_country));
+                return Err(format!(
+                    "No available Proton servers found for country {}",
+                    target_country
+                ));
             }
         }
 
@@ -298,11 +698,15 @@ impl ProtonApiClient {
         candidates.sort_by(|a, b| {
             let score_a = a.score.or(a.load).unwrap_or(50.0);
             let score_b = b.score.or(b.load).unwrap_or(50.0);
-            score_a.partial_cmp(&score_b).unwrap_or(std::cmp::Ordering::Equal)
+            score_a
+                .partial_cmp(&score_b)
+                .unwrap_or(std::cmp::Ordering::Equal)
         });
 
         Ok(candidates.remove(0))
     }
+
+    // -- WireGuard ----------------------------------------------------------
 
     pub fn generate_proton_wireguard_keys() -> (String, String) {
         use rand::RngCore;
@@ -314,12 +718,14 @@ impl ProtonApiClient {
         let pub_bytes = signing_key.verifying_key().to_bytes();
 
         // Ed25519 SPKI DER prefix (RFC 8410)
-        let prefix: [u8; 12] = [0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00];
+        let prefix: [u8; 12] = [
+            0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+        ];
         let mut der = Vec::with_capacity(44);
         der.extend_from_slice(&prefix);
         der.extend_from_slice(&pub_bytes);
 
-        let b64_der = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &der);
+        let b64_der = base64::engine::general_purpose::STANDARD.encode(&der);
         let mut pem = String::from("-----BEGIN PUBLIC KEY-----\n");
         for chunk in b64_der.as_bytes().chunks(64) {
             pem.push_str(std::str::from_utf8(chunk).unwrap_or_default());
@@ -328,13 +734,13 @@ impl ProtonApiClient {
         pem.push_str("-----END PUBLIC KEY-----\n");
 
         // WireGuard private key = clamp(sha512(seed)[..32])
-        let h = Sha512::digest(&seed);
+        let h = Sha512::digest(seed);
         let mut wg_priv = [0u8; 32];
         wg_priv.copy_from_slice(&h[0..32]);
         wg_priv[0] &= 248;
         wg_priv[31] &= 127;
         wg_priv[31] |= 64;
-        let priv_b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &wg_priv);
+        let priv_b64 = base64::engine::general_purpose::STANDARD.encode(wg_priv);
 
         (priv_b64, pem)
     }
@@ -358,7 +764,9 @@ impl ProtonApiClient {
             "Duration": "365d"
         });
 
-        let resp = self.http.post(&url)
+        let resp = self
+            .http
+            .post(&url)
             .header("x-pm-uid", uid)
             .bearer_auth(access_token)
             .json(&payload)
@@ -367,10 +775,16 @@ impl ProtonApiClient {
             .map_err(|e| format!("Failed to register WireGuard certificate: {}", e))?;
 
         let status = resp.status();
-        let body = resp.text().await.map_err(|e| format!("Failed to read certificate response: {}", e))?;
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| format!("Failed to read certificate response: {}", e))?;
 
         if !status.is_success() {
-            return Err(format!("Proton API certificate error (HTTP {}): {}", status, body));
+            return Err(format!(
+                "Proton API certificate error (HTTP {}): {}",
+                status, body
+            ));
         }
 
         let cert_resp: CertificateResponse = serde_json::from_str(&body)
@@ -418,7 +832,10 @@ impl ProtonApiClient {
         }
 
         if private_key.is_empty() || public_key.is_empty() || endpoint.is_empty() {
-            return Err("Missing required fields in WireGuard config (PrivateKey, PublicKey, Endpoint)".to_string());
+            return Err(
+                "Missing required fields in WireGuard config (PrivateKey, PublicKey, Endpoint)"
+                    .to_string(),
+            );
         }
 
         if address.is_empty() {
@@ -434,5 +851,83 @@ impl ProtonApiClient {
             server_public_key: public_key,
             server_endpoint: endpoint,
         })
+    }
+}
+
+/// Constant-time check of the SRP server proof. A mismatch means the API did
+/// not derive the same shared secret, i.e. a wrong modulus or a tampered reply.
+fn verify_server_proof(resp: &AuthResponse, proofs: &SrpProofs) -> Result<(), AuthError> {
+    let Some(server_proof) = resp.server_proof.as_deref() else {
+        return Err(AuthError::new(
+            AuthErrorKind::Protocol,
+            resp.code,
+            "Proton /auth response did not include ServerProof",
+        ));
+    };
+
+    let got = base64::engine::general_purpose::STANDARD
+        .decode(server_proof.trim())
+        .map_err(|e| {
+            AuthError::new(
+                AuthErrorKind::Protocol,
+                resp.code,
+                format!("ServerProof is not valid base64: {}", e),
+            )
+        })?;
+
+    let expected = &proofs.expected_server_proof;
+    if got.len() != expected.len() || got.ct_eq(expected).unwrap_u8() != 1 {
+        return Err(AuthError::new(
+            AuthErrorKind::ServerProofMismatch,
+            0,
+            "SRP server proof mismatch",
+        ));
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    #[test]
+    fn takes_the_newest_version_entry() {
+        let yml = "version: 4.21.0\ntime: 2026/11/27 08:03\n---\nversion: 4.20.0\n";
+        assert_eq!(parse_app_version(yml).as_deref(), Some("4.21.0"));
+    }
+
+    #[test]
+    fn ignores_content_without_a_version() {
+        assert_eq!(parse_app_version("hello\nworld\n"), None);
+        assert_eq!(parse_app_version("version: beta\n"), None);
+        assert_eq!(parse_app_version(""), None);
+    }
+
+    #[test]
+    fn headers_use_the_proton_app_version_format() {
+        let client = ProtonApiClient::with_version("4.21.0");
+        assert_eq!(client.app_version, "linux-vpn@4.21.0");
+    }
+
+    #[test]
+    fn auth_errors_are_classified() {
+        assert_eq!(
+            AuthError::from_code(2028, None).kind,
+            AuthErrorKind::AccountLimited
+        );
+        assert_eq!(
+            AuthError::from_code(9001, None).kind,
+            AuthErrorKind::HumanVerification
+        );
+        assert_eq!(
+            AuthError::from_code(8002, None).kind,
+            AuthErrorKind::InvalidCredentials
+        );
+        assert_eq!(
+            AuthError::from_code(5003, None).kind,
+            AuthErrorKind::StaleClient
+        );
+        assert!(AuthError::from_code(2028, None).is_account_limited());
     }
 }

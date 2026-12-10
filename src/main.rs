@@ -8,7 +8,7 @@ pub mod tunnel;
 
 use clap::{Parser, Subcommand};
 use config::{AccountConfig, DaemonSettings};
-use daemon::DaemonScheduler;
+use daemon::{AccountMaintenance, DaemonScheduler};
 use menu::{MenuPrompts, MenuViews};
 use proxy::{AuthPolicy, ProxyRouter, Socks5Server};
 use std::path::PathBuf;
@@ -133,8 +133,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             // Spawn background 4-hour benchmark & reconnection scheduler
-            let scheduler = DaemonScheduler::new(config_dir, router);
+            let scheduler = DaemonScheduler::new(config_dir.clone(), router);
             scheduler.spawn_loop();
+
+            // Keep API sessions and WireGuard certificates alive so the proxy
+            // can run for months without a new login.
+            let maintenance = AccountMaintenance::new(config_dir);
+            maintenance.spawn();
 
             println!("[Daemon] Running successfully. Press Ctrl+C to terminate.");
             tokio::signal::ctrl_c().await?;

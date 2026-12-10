@@ -31,6 +31,14 @@ pub struct AccountConfig {
     pub tokens: AuthTokens,
     pub wireguard: WireguardConfig,
     pub created_at: u64,
+    /// Unix time at which `tokens.access_token` stops working. Refreshed in the
+    /// background by the daemon, so a long-running install never needs a login.
+    #[serde(default)]
+    pub expires_at: Option<u64>,
+    /// Unix time at which the WireGuard certificate should be re-issued.
+    /// The server drops the peer when it expires.
+    #[serde(default)]
+    pub cert_refresh_at: Option<u64>,
 }
 
 impl AccountConfig {
