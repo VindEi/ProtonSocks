@@ -1,4 +1,4 @@
-use crate::api::client::{AuthError, ProtonApiClient};
+use crate::api::client::{clear_cached_version, AuthError, AuthErrorKind, ProtonApiClient};
 use crate::api::srp::ProtonSrp;
 use crate::benchmark::BenchmarkRunner;
 use crate::config::{AccountConfig, AuthTokens, DaemonSettings, WireguardConfig};
@@ -148,7 +148,10 @@ impl MenuPrompts {
             Ok(u) => u.trim().to_string(),
             Err(_) => return,
         };
-        let password = match Password::new("Proton Password:").prompt() {
+        let password = match Password::new("Proton Password:")
+            .without_confirmation()
+            .prompt()
+        {
             Ok(p) => p,
             Err(_) => return,
         };
@@ -713,6 +716,9 @@ fn write_auth_lock(config_dir: &Path, username: &str) {
 
 fn report_auth_error(config_dir: &Path, username: &str, err: &AuthError) {
     println!("{}", format!("Login failed: {}", err).red());
+    if err.kind == AuthErrorKind::StaleClient {
+        clear_cached_version(config_dir);
+    }
     if err.is_account_limited() {
         write_auth_lock(config_dir, username);
         println!(

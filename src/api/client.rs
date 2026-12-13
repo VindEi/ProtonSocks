@@ -14,10 +14,10 @@ const PROTON_API_BASE: &str = "https://vpn-api.proton.me";
 /// suspicious fingerprint, so the version is resolved at startup the same way
 /// the official GTK client advertises it.
 const VERSIONS_URL: &str =
-    "https://raw.githubusercontent.com/ProtonVPN/proton-vpn-gtk-app/stable/versions.yml";
+    "https://raw.githubusercontent.com/ProtonVPN/python-proton-vpn-api-core/master/versions.yml";
 
 /// Used only when neither the local cache nor the network is reachable.
-const FALLBACK_VERSION: &str = "4.21.0";
+const FALLBACK_VERSION: &str = "6.3.0";
 const APP_VERSION_TTL: u64 = 24 * 3600;
 const APP_VERSION_FILE: &str = "appversion.json";
 
@@ -31,17 +31,22 @@ fn now_secs() -> u64 {
 #[derive(Debug, Deserialize, serde::Serialize)]
 struct CachedVersion {
     ts: u64,
-    version: String,
+    // Field name distinct from legacy `version` so old 4.x gtk cache files auto-invalidate.
+    core_version: String,
 }
 
 fn app_version_path(config_dir: &Path) -> PathBuf {
     config_dir.join(APP_VERSION_FILE)
 }
 
+pub fn clear_cached_version(config_dir: &Path) {
+    let _ = std::fs::remove_file(app_version_path(config_dir));
+}
+
 fn read_cached_version(config_dir: &Path) -> Option<CachedVersion> {
     let raw = std::fs::read_to_string(app_version_path(config_dir)).ok()?;
     let cached: CachedVersion = serde_json::from_str(&raw).ok()?;
-    if cached.version.trim().is_empty() {
+    if cached.core_version.trim().is_empty() {
         None
     } else {
         Some(cached)
@@ -50,7 +55,7 @@ fn read_cached_version(config_dir: &Path) -> Option<CachedVersion> {
 
 fn write_cached_version(config_dir: &Path, version: &str) {
     let _ = std::fs::create_dir_all(config_dir);
-    let payload = serde_json::json!({ "ts": now_secs(), "version": version });
+    let payload = serde_json::json!({ "ts": now_secs(), "core_version": version });
     let _ = std::fs::write(app_version_path(config_dir), payload.to_string());
 }
 
@@ -69,7 +74,7 @@ pub async fn resolve_proton_version(config_dir: &Path) -> String {
     let cached = read_cached_version(config_dir);
     if let Some(c) = &cached {
         if now_secs().saturating_sub(c.ts) < APP_VERSION_TTL {
-            return c.version.clone();
+            return c.core_version.clone();
         }
     }
 
@@ -89,7 +94,7 @@ pub async fn resolve_proton_version(config_dir: &Path) -> String {
     }
 
     cached
-        .map(|c| c.version)
+        .map(|c| c.core_version)
         .unwrap_or_else(|| FALLBACK_VERSION.to_string())
 }
 
@@ -335,7 +340,7 @@ impl ProtonApiClient {
 
     /// Builds a client pinned to a specific version (tests / offline use).
     pub fn with_version(version: &str) -> Self {
-        let app_version = format!("linux-vpn@{}", version);
+        let app_version = format!("linux-vpn-gui@{}", version);
         let user_agent = format!("ProtonVPN/{} (Linux; Ubuntu)", version);
 
         let mut headers = HeaderMap::new();
@@ -893,8 +898,8 @@ mod version_tests {
 
     #[test]
     fn takes_the_newest_version_entry() {
-        let yml = "version: 4.21.0\ntime: 2026/11/27 08:03\n---\nversion: 4.20.0\n";
-        assert_eq!(parse_app_version(yml).as_deref(), Some("4.21.0"));
+        let yml = "version: 6.3.0\ntime: 2026/11/27 08:03\n---\nversion: 6.2.0\n";
+        assert_eq!(parse_app_version(yml).as_deref(), Some("6.3.0"));
     }
 
     #[test]
@@ -906,8 +911,8 @@ mod version_tests {
 
     #[test]
     fn headers_use_the_proton_app_version_format() {
-        let client = ProtonApiClient::with_version("4.21.0");
-        assert_eq!(client.app_version, "linux-vpn@4.21.0");
+        let client = ProtonApiClient::with_version("6.3.0");
+        assert_eq!(client.app_version, "linux-vpn-gui@6.3.0");
     }
 
     #[test]
