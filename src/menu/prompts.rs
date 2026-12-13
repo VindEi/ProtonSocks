@@ -35,46 +35,47 @@ impl MenuPrompts {
             );
 
             let options = vec![
-                "[1] Dashboard & Status",
-                "[2] Add Proton Account (API or .conf)",
-                "[3] Remove Account",
-                "[4] Run Ping & Speed Benchmark",
-                "[5] Set Auto-Best Mode (Ping vs Speed)",
-                "[6] Settings (Ports, Bind IP, Auth)",
-                "[7] Check for Updates / Update",
-                "[8] Exit",
+                "[1] Dashboard",
+                "[2] Manage Accounts",
+                "[3] Benchmark",
+                "[4] Settings",
+                "[5] Update",
+                "[6] Exit",
             ];
 
             let ans = Select::new("Select an action:", options).prompt();
             match ans {
-                Ok("[1] Dashboard & Status") => {
+                Ok("[1] Dashboard") => {
                     MenuViews::render_dashboard(&settings, &accounts);
                     let _ = Text::new("Press Enter to return to menu...").prompt();
                 }
-                Ok("[2] Add Proton Account (API or .conf)") => {
-                    self.flow_add_account(&mut settings, &accounts).await;
+                Ok("[2] Manage Accounts") => {
+                    self.flow_manage_accounts(&mut settings, &accounts).await;
                 }
-                Ok("[3] Remove Account") => {
-                    self.flow_remove_account(&accounts).await;
-                }
-                Ok("[4] Run Ping & Speed Benchmark") => {
+                Ok("[3] Benchmark") => {
                     self.flow_benchmark(&settings, &accounts).await;
                 }
-                Ok("[5] Set Auto-Best Mode (Ping vs Speed)") => {
-                    self.flow_set_auto_best(&mut settings).await;
-                }
-                Ok("[6] Settings (Ports, Bind IP, Auth)") => {
+                Ok("[4] Settings") => {
                     self.flow_settings(&mut settings).await;
                 }
-                Ok("[7] Check for Updates / Update") => {
+                Ok("[5] Update") => {
                     self.flow_update().await;
                 }
-                Ok("[8] Exit") | Err(_) => {
+                Ok("[6] Exit") | Err(_) => {
                     println!("{}", "Goodbye!".green());
                     break;
                 }
                 _ => {}
             }
+        }
+    }
+
+    async fn flow_manage_accounts(&self, settings: &mut DaemonSettings, accounts: &[AccountConfig]) {
+        let options = vec!["Add Account", "Remove Account", "Back"];
+        match Select::new("Manage Accounts:", options).prompt() {
+            Ok("Add Account") => self.flow_add_account(settings, accounts).await,
+            Ok("Remove Account") => self.flow_remove_account(accounts).await,
+            _ => {}
         }
     }
 
@@ -491,15 +492,17 @@ impl MenuPrompts {
 
     async fn flow_settings(&self, settings: &mut DaemonSettings) {
         let options = vec![
-            "Change Base Port (Current: Auto-Best)",
-            "Toggle Bind Address (127.0.0.1 vs 0.0.0.0)",
+            "Change Base Port",
+            "Toggle Bind Address",
             "Set / Change SOCKS5 Credentials",
-            "Set Optimization Timer Interval (Hours)",
+            "Set Auto-Best Metric (Ping vs Speed)",
+            "Set Optimization Interval (Hours)",
+            "Back",
         ];
 
-        let sel = match Select::new("Choose setting to modify:", options).prompt() {
-            Ok(s) => s,
-            Err(_) => return,
+        let sel = match Select::new("Settings:", options).prompt() {
+            Ok(s) if s != "Back" => s,
+            _ => return,
         };
 
         if sel.starts_with("Change Base Port") {
@@ -527,7 +530,10 @@ impl MenuPrompts {
             settings.auth_required = true;
             settings.auth_username = Text::new("SOCKS5 Username:").prompt().unwrap_or_default();
             settings.auth_password = Text::new("SOCKS5 Password:").prompt().unwrap_or_default();
-        } else if sel.starts_with("Set Optimization Timer") {
+        } else if sel.starts_with("Set Auto-Best Metric") {
+            self.flow_set_auto_best(settings).await;
+            return;
+        } else if sel.starts_with("Set Optimization Interval") {
             if let Ok(hours) = CustomType::<u64>::new("Benchmark interval (hours):").with_default(settings.benchmark_interval_hours).prompt() {
                 settings.benchmark_interval_hours = hours;
             }

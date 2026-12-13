@@ -1,6 +1,6 @@
 [package]
 name = "proton-socks"
-version = "0.2.7"
+version = "0.2.8"
 edition = "2021"
 authors = ["VindEi"]
 description = "Pure Rust userspace WireGuard SOCKS5 proxy gateway for Proton VPN"

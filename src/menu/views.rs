@@ -60,7 +60,7 @@ impl MenuViews {
         );
 
         if accounts.is_empty() {
-            println!("\n{}", "No Proton accounts configured yet. Select [2] Add Proton Account to start.".yellow());
+            println!("\n{}", "No Proton accounts configured yet. Select [2] Manage Accounts to add one.".yellow());
             return;
         }
 
