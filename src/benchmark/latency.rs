@@ -80,4 +80,31 @@ impl LatencyProbe {
             Ok(duration.as_millis() as u64)
         }).await.map_err(|_| "Latency probe timed out".to_string())?
     }
+
+    /// Tests end-to-end IPv6 connectivity through the SOCKS5 proxy via ATYP=0x04
+    /// to Cloudflare's IPv6 address (2606:4700:4700::1111:80).
+    pub async fn check_ipv6(proxy_host: &str, proxy_port: u16, timeout: Duration) -> bool {
+        let target_v6: std::net::Ipv6Addr = "2606:4700:4700::1111".parse().unwrap();
+        let res = tokio::time::timeout(timeout, async {
+            let mut stream = TcpStream::connect(format!("{}:{}", proxy_host, proxy_port))
+                .await
+                .ok()?;
+            stream.write_all(&[0x05, 0x01, 0x00]).await.ok()?;
+            let mut resp = [0u8; 2];
+            stream.read_exact(&mut resp).await.ok()?;
+            if resp != [0x05, 0x00] {
+                return None;
+            }
+            let mut req = Vec::with_capacity(22);
+            req.extend_from_slice(&[0x05, 0x01, 0x00, 0x04]);
+            req.extend_from_slice(&target_v6.octets());
+            req.extend_from_slice(&80u16.to_be_bytes());
+            stream.write_all(&req).await.ok()?;
+            let mut reply = [0u8; 4];
+            stream.read_exact(&mut reply).await.ok()?;
+            (reply[1] == 0x00).then_some(())
+        })
+        .await;
+        matches!(res, Ok(Some(())))
+    }
 }

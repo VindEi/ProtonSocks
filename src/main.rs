@@ -17,7 +17,7 @@ use tunnel::AccountTunnel;
 #[derive(Parser)]
 #[command(name = "ProtonSocks")]
 #[command(author = "VindEi")]
-#[command(version = "0.1.0")]
+#[command(version = env!("CARGO_PKG_VERSION"))]
 #[command(about = "Pure-Rust userspace WireGuard SOCKS5 proxy gateway for Proton VPN", long_about = None)]
 struct Cli {
     #[arg(short, long, help = "Custom configuration directory (default: /etc/proton-socks)")]

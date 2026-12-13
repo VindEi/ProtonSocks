@@ -29,8 +29,24 @@ impl MenuViews {
  | |_) | '__/ _ \| __/ _ \| '_ \ \___ \ / _ \ / __| |/ / __|
  |  __/| | | (_) | || (_) | | | | ___) | (_) | (__|   <\__ \ 
  |_|   |_|  \___/ \__\___/|_| |_||____/ \___/ \___|_|\_\___/
-        Pure-Rust Userspace Proton VPN SOCKS5 Gateway
-"#.cyan().bold());
+        Pure-Rust Userspace Proton VPN SOCKS5 Gateway"#.cyan().bold());
+    }
+
+    pub fn print_status_bar(daemon_active: bool, account_count: usize, bind_addr: &str, base_port: u16) {
+        let ver = format!("v{}", env!("CARGO_PKG_VERSION")).cyan().bold();
+        let status = if daemon_active {
+            "Active".green().bold()
+        } else {
+            "Stopped".red().bold()
+        };
+        println!(
+            "  {}  |  Daemon: {}  |  Accounts: {}  |  Gateway: {}:{}\n",
+            ver,
+            status,
+            account_count.to_string().yellow(),
+            bind_addr.dimmed(),
+            base_port.to_string().dimmed()
+        );
     }
 
     pub fn render_dashboard(settings: &DaemonSettings, accounts: &[AccountConfig]) {

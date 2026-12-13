@@ -24,9 +24,15 @@ impl MenuPrompts {
 
     pub async fn run_main_loop(&self) {
         loop {
-            MenuViews::print_banner();
             let mut settings = DaemonSettings::load_or_default(&self.config_dir);
             let accounts = AccountConfig::load_all(&self.config_dir);
+            MenuViews::print_banner();
+            MenuViews::print_status_bar(
+                is_daemon_running(),
+                accounts.len(),
+                &settings.bind_address,
+                settings.base_port,
+            );
 
             let options = vec![
                 "[1] Dashboard & Status",
@@ -326,6 +332,15 @@ impl MenuPrompts {
                 return;
             }
         };
+        println!(
+            "{}",
+            format!(
+                "Selected {} (IPv6: {})",
+                best_server.name,
+                if best_server.supports_ipv6() { "yes" } else { "no" }
+            )
+            .dimmed()
+        );
 
         println!("{}", "Registering userspace WireGuard certificate...".cyan());
         let (priv_key, client_pub_pem) = ProtonApiClient::generate_proton_wireguard_keys();
@@ -520,11 +535,13 @@ impl MenuPrompts {
 
         let _ = settings.save(&self.config_dir);
         println!("{}", "Settings saved successfully!".green());
+        restart_daemon_if_running();
         let _ = Text::new("Press Enter to continue...").prompt();
     }
 
     pub async fn flow_update(&self) {
-        println!("{}", "Checking for updates...".cyan());
+        let current_ver = format!("v{}", env!("CARGO_PKG_VERSION"));
+        println!("{}", "Checking GitHub for the latest release...".cyan());
 
         let asset_name = if cfg!(target_arch = "x86_64") {
             "ProtonSocks-linux-amd64"
@@ -534,35 +551,77 @@ impl MenuPrompts {
             ""
         };
 
+        let latest = fetch_latest_release().await;
+        println!("  Current version : {}", current_ver.yellow());
+        let (target_label, up_to_date) = match &latest {
+            Some(rel) => {
+                let date = rel.published_at.get(..10).unwrap_or(&rel.published_at);
+                println!("  Latest release  : {} ({})", rel.tag_name.green().bold(), date.dimmed());
+                if !rel.name.is_empty() && rel.name != rel.tag_name {
+                    println!("  Release notes   : {}", rel.name.dimmed());
+                }
+                let same = rel.tag_name.trim_start_matches('v') == env!("CARGO_PKG_VERSION");
+                if same {
+                    println!("{}", format!("\nYou are already on the latest version ({}).", current_ver).green());
+                } else {
+                    println!(
+                        "{}",
+                        format!("\nUpdate available: {} -> {}", current_ver, rel.tag_name)
+                            .green()
+                            .bold()
+                    );
+                }
+                (rel.tag_name.clone(), same)
+            }
+            None => {
+                println!("  Latest release  : {}", "unable to query GitHub API (will try latest download URL)".yellow());
+                ("latest".to_string(), false)
+            }
+        };
+
         if !asset_name.is_empty() {
-            let confirm = Confirm::new("Download and install latest release binary from GitHub?")
-                .with_default(true)
+            let prompt = if up_to_date {
+                format!("Reinstall {} anyway?", target_label)
+            } else {
+                format!("Download and install {} ({})?", target_label, asset_name)
+            };
+            let confirm = Confirm::new(&prompt)
+                .with_default(!up_to_date)
                 .prompt();
 
-            if confirm.unwrap_or(false) {
-                println!("{}", "Downloading latest release binary...".cyan());
-                let download_url = format!(
-                    "https://github.com/VindEi/ProtonSocks/releases/latest/download/{}",
-                    asset_name
-                );
-                let tmp_bin = "/tmp/ProtonSocks_update";
-                let status = std::process::Command::new("curl")
-                    .args(["-sLf", &download_url, "-o", tmp_bin])
-                    .status();
+            if !confirm.unwrap_or(false) {
+                println!("{}", "Update cancelled.".dimmed());
+                let _ = Text::new("Press Enter to continue...").prompt();
+                return;
+            }
 
-                match status {
-                    Ok(s) if s.success() => {
-                        let _ = std::process::Command::new("chmod").args(["755", tmp_bin]).status();
-                        let _ = std::process::Command::new("mv").args([tmp_bin, "/usr/local/bin/ProtonSocks"]).status();
-                        let _ = std::process::Command::new("ln").args(["-sf", "/usr/local/bin/ProtonSocks", "/usr/local/bin/psocks"]).status();
-                        let _ = std::process::Command::new("systemctl").args(["restart", "ProtonSocks"]).status();
-                        println!("{}", "ProtonSocks updated to latest release and service restarted!".green().bold());
-                        let _ = Text::new("Press Enter to continue...").prompt();
-                        return;
-                    }
-                    _ => {
-                        println!("{}", "Could not download pre-built release binary from GitHub.".yellow());
-                    }
+            println!("{}", format!("Downloading {}...", asset_name).cyan());
+            let download_url = format!(
+                "https://github.com/VindEi/ProtonSocks/releases/latest/download/{}",
+                asset_name
+            );
+            let tmp_bin = "/tmp/ProtonSocks_update";
+            let status = std::process::Command::new("curl")
+                .args(["-sLf", &download_url, "-o", tmp_bin])
+                .status();
+
+            match status {
+                Ok(s) if s.success() => {
+                    let _ = std::process::Command::new("chmod").args(["755", tmp_bin]).status();
+                    let _ = std::process::Command::new("mv").args([tmp_bin, "/usr/local/bin/ProtonSocks"]).status();
+                    let _ = std::process::Command::new("ln").args(["-sf", "/usr/local/bin/ProtonSocks", "/usr/local/bin/psocks"]).status();
+                    let _ = std::process::Command::new("systemctl").args(["restart", "ProtonSocks"]).status();
+                    println!(
+                        "{}",
+                        format!("ProtonSocks updated to {} and service restarted!", target_label)
+                            .green()
+                            .bold()
+                    );
+                    let _ = Text::new("Press Enter to continue...").prompt();
+                    return;
+                }
+                _ => {
+                    println!("{}", "Could not download pre-built release binary from GitHub.".yellow());
                 }
             }
         }
@@ -684,22 +743,57 @@ struct AuthLock {
     until: u64,
 }
 
-fn restart_daemon_if_running() {
+#[derive(serde::Deserialize)]
+struct GitHubRelease {
+    tag_name: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    published_at: String,
+}
+
+async fn fetch_latest_release() -> Option<GitHubRelease> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(6))
+        .user_agent(format!("ProtonSocks/{}", env!("CARGO_PKG_VERSION")))
+        .build()
+        .ok()?;
+    client
+        .get("https://api.github.com/repos/VindEi/ProtonSocks/releases/latest")
+        .send()
+        .await
+        .ok()?
+        .json::<GitHubRelease>()
+        .await
+        .ok()
+}
+
+fn is_daemon_running() -> bool {
     #[cfg(target_os = "linux")]
     {
-        let active = std::process::Command::new("systemctl")
+        std::process::Command::new("systemctl")
             .args(["is-active", "--quiet", "ProtonSocks"])
             .status()
             .map(|s| s.success())
-            .unwrap_or(false);
-        if active {
+            .unwrap_or(false)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+fn restart_daemon_if_running() {
+    #[cfg(target_os = "linux")]
+    {
+        if is_daemon_running() {
             let ok = std::process::Command::new("systemctl")
                 .args(["restart", "ProtonSocks"])
                 .status()
                 .map(|s| s.success())
                 .unwrap_or(false);
             if ok {
-                println!("{}", "Daemon reloaded with updated accounts.".dimmed());
+                println!("{}", "Daemon reloaded with updated configuration.".dimmed());
             }
         }
     }

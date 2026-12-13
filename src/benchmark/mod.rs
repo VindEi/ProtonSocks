@@ -20,6 +20,8 @@ pub struct BenchmarkResult {
     pub ping_display: String,
     #[tabled(rename = "Speed (Mbps)")]
     pub speed_display: String,
+    #[tabled(rename = "IPv6")]
+    pub ipv6_display: String,
     #[tabled(rename = "Status")]
     pub status: String,
 
@@ -56,12 +58,24 @@ impl BenchmarkRunner {
             (None, "N/A".to_string())
         };
 
+        // End-to-end IPv6 check (2s timeout, only if IPv4 ping passed)
+        let ipv6_display = if ping_ms.is_some() {
+            if LatencyProbe::check_ipv6(proxy_host, account.port, Duration::from_secs(2)).await {
+                "YES".to_string()
+            } else {
+                "NO".to_string()
+            }
+        } else {
+            "N/A".to_string()
+        };
+
         BenchmarkResult {
             account_id: account.id.clone(),
             country: account.country.clone(),
             port: account.port,
             ping_display,
             speed_display,
+            ipv6_display,
             status,
             ping_ms,
             speed_mbps,
