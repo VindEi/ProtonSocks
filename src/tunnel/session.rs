@@ -109,12 +109,24 @@ impl WireguardSession {
                     match res {
                         TunnResult::WriteToNetwork(packet) => {
                             let _ = udp_socket.send(packet).await;
+                            // Flush any queued packets boringtun released after handshake completion.
+                            loop {
+                                match t.decapsulate(None, &[], &mut decaps_buf) {
+                                    TunnResult::WriteToNetwork(p) => {
+                                        let _ = udp_socket.send(p).await;
+                                    }
+                                    _ => break,
+                                }
+                            }
                         }
                         TunnResult::WriteToTunnelV4(packet, _) => {
                             let _ = inbound_ip_tx.send(packet.to_vec()).await;
                         }
                         TunnResult::WriteToTunnelV6(packet, _) => {
                             let _ = inbound_ip_tx.send(packet.to_vec()).await;
+                        }
+                        TunnResult::Err(e) => {
+                            eprintln!("[WireGuard] Decapsulate error: {:?}", e);
                         }
                         _ => {}
                     }

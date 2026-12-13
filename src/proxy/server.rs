@@ -36,8 +36,8 @@ impl Socks5Server {
                         let r = router.clone();
                         let a = auth_policy.clone();
                         tokio::spawn(async move {
-                            if let Err(_e) = Self::handle_client(stream, port, r, a).await {
-                                // SOCKS client disconnected or auth failed
+                            if let Err(e) = Self::handle_client(stream, port, r, a).await {
+                                eprintln!("[SOCKS5] Port {} connection error: {}", port, e);
                             }
                         });
                     }
@@ -95,13 +95,13 @@ impl Socks5Server {
                 stream.read_exact(&mut domain_bytes).await?;
                 let domain = String::from_utf8_lossy(&domain_bytes).to_string();
 
-                // Resolve hostname
+                // Resolve hostname (prefer IPv4 since the userspace netstack is IPv4-only)
                 match tokio::net::lookup_host(format!("{}:80", domain)).await {
-                    Ok(mut addrs) => match addrs.next() {
+                    Ok(mut addrs) => match addrs.find(|a| a.is_ipv4()) {
                         Some(addr) => addr.ip(),
                         None => {
                             stream.write_all(&[0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await?;
-                            return Err(io::Error::new(io::ErrorKind::NotFound, "Host unreachable"));
+                            return Err(io::Error::new(io::ErrorKind::NotFound, "No IPv4 address for host"));
                         }
                     },
                     Err(_) => {

@@ -132,6 +132,8 @@ impl NetstackEngine {
             iface.update_ip_addrs(|addrs| {
                 addrs.push(IpCidr::Ipv4(Ipv4Cidr::new(self.client_ip, 32))).unwrap();
             });
+            // Route all external IPv4 traffic out the WireGuard IP device.
+            let _ = iface.routes_mut().add_default_ipv4_route(Ipv4Address::new(10, 2, 0, 1));
 
             let mut sockets = SocketSet::new(vec![]);
             let mut active_connections: HashMap<
@@ -167,7 +169,10 @@ impl NetstackEngine {
                                     let o = v4.octets();
                                     Ipv4Address::new(o[0], o[1], o[2], o[3])
                                 }
-                                _ => continue, // IPv4 supported
+                                _ => {
+                                    let _ = reply.send(Err("IPv6 targets are not supported".to_string()));
+                                    continue;
+                                }
                             };
 
                             let remote_endpoint = (target_ip, target.port());
@@ -190,8 +195,8 @@ impl NetstackEngine {
                 for (&handle, (client_rx, client_tx, pending_reply)) in active_connections.iter_mut() {
                     let socket = sockets.get_mut::<TcpSocket>(handle);
 
-                    // Check if newly connected
-                    if socket.is_active() && pending_reply.is_some() {
+                    // Notify caller once the TCP 3-way handshake completes.
+                    if socket.state() == TcpState::Established && pending_reply.is_some() {
                         let (reply, to_netstack_tx) = pending_reply.take().unwrap();
                         let _ = reply.send(Ok(to_netstack_tx));
                     }
@@ -208,13 +213,30 @@ impl NetstackEngine {
 
                     // Send data from client to smoltcp socket
                     if socket.can_send() {
-                        while let Ok(chunk) = client_rx.try_recv() {
-                            let _ = socket.send_slice(&chunk);
+                        loop {
+                            match client_rx.try_recv() {
+                                Ok(chunk) => {
+                                    let _ = socket.send_slice(&chunk);
+                                }
+                                Err(mpsc::error::TryRecvError::Empty) => break,
+                                Err(mpsc::error::TryRecvError::Disconnected) => {
+                                    socket.close();
+                                    break;
+                                }
+                            }
                         }
+                    }
+
+                    // Peer finished sending and we drained the buffer: finish closing so EOF reaches the SOCKS client.
+                    if socket.state() == TcpState::CloseWait && !socket.can_recv() {
+                        socket.close();
                     }
 
                     // Close handling
                     if socket.state() == TcpState::Closed || socket.state() == TcpState::TimeWait {
+                        if let Some((reply, _)) = pending_reply.take() {
+                            let _ = reply.send(Err("TCP handshake failed or timed out".to_string()));
+                        }
                         sockets_to_remove.push(handle);
                     }
                 }
