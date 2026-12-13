@@ -2,7 +2,7 @@ use smoltcp::iface::{Config, Interface, PollResult, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::tcp::{Socket as TcpSocket, SocketBuffer as TcpSocketBuffer, State as TcpState};
 use smoltcp::time::Instant;
-use smoltcp::wire::{HardwareAddress, IpCidr, Ipv4Address, Ipv4Cidr};
+use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, Ipv4Address, Ipv4Cidr, Ipv6Address, Ipv6Cidr};
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -133,12 +133,17 @@ impl NetstackEngine {
 
             let mut config = Config::new(HardwareAddress::Ip);
             config.random_seed = rand::random();
+            let client_ipv6 = Ipv6Address::new(0x2a07, 0xb944, 0, 0, 0, 0, 2, 2);
             let mut iface = Interface::new(config, &mut device, Instant::now());
             iface.update_ip_addrs(|addrs| {
                 addrs.push(IpCidr::Ipv4(Ipv4Cidr::new(self.client_ip, 32))).unwrap();
+                addrs.push(IpCidr::Ipv6(Ipv6Cidr::new(client_ipv6, 128))).unwrap();
             });
-            // Route all external IPv4 traffic out the WireGuard IP device.
+            // Route all external IPv4 & IPv6 traffic out the WireGuard IP device.
             let _ = iface.routes_mut().add_default_ipv4_route(Ipv4Address::new(10, 2, 0, 1));
+            let _ = iface
+                .routes_mut()
+                .add_default_ipv6_route(Ipv6Address::new(0x2a07, 0xb944, 0, 0, 0, 0, 0, 1));
 
             let mut sockets = SocketSet::new(vec![]);
             struct ConnState {
@@ -165,19 +170,22 @@ impl NetstackEngine {
                         let local_port = next_ephemeral_port;
                         next_ephemeral_port = if next_ephemeral_port >= 65000 { 40000 } else { next_ephemeral_port + 1 };
 
-                        let target_ip = match target.ip() {
+                        let (remote_ip, local_ip) = match target.ip() {
                             std::net::IpAddr::V4(v4) => {
                                 let o = v4.octets();
-                                Ipv4Address::new(o[0], o[1], o[2], o[3])
+                                (
+                                    IpAddress::Ipv4(Ipv4Address::new(o[0], o[1], o[2], o[3])),
+                                    IpAddress::Ipv4(self.client_ip),
+                                )
                             }
-                            _ => {
-                                let _ = reply.send(Err("IPv6 targets are not supported".to_string()));
-                                return;
-                            }
+                            std::net::IpAddr::V6(v6) => (
+                                IpAddress::Ipv6(v6),
+                                IpAddress::Ipv6(client_ipv6),
+                            ),
                         };
 
-                        let remote_endpoint = (target_ip, target.port());
-                        let local_endpoint = (self.client_ip, local_port);
+                        let remote_endpoint = (remote_ip, target.port());
+                        let local_endpoint = (local_ip, local_port);
 
                         if let Err(e) = socket.connect(iface.context(), remote_endpoint, local_endpoint) {
                             let _ = reply.send(Err(format!("Socket connect error: {:?}", e)));
@@ -294,11 +302,17 @@ impl NetstackEngine {
                 if !delay.is_zero() {
                     tokio::select! {
                         biased;
-                        Some(packet) = inbound_ip_rx.recv() => {
-                            device.rx_queue.push_back(packet);
+                        pkt = inbound_ip_rx.recv() => {
+                            match pkt {
+                                Some(packet) => device.rx_queue.push_back(packet),
+                                None => break,
+                            }
                         }
-                        Some(cmd) = cmd_rx.recv() => {
-                            accept_cmd(cmd, &mut iface, &mut sockets, &mut active_connections);
+                        cmd = cmd_rx.recv() => {
+                            match cmd {
+                                Some(cmd) => accept_cmd(cmd, &mut iface, &mut sockets, &mut active_connections),
+                                None => break, // Tunnel handle dropped (e.g., server rotation)
+                            }
                         }
                         _ = wake_loop.notified() => {}
                         _ = tokio::time::sleep(delay) => {}

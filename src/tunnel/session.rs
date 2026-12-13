@@ -68,18 +68,25 @@ impl WireguardSession {
             }
         }
 
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+
         // Spawn timer worker for keepalives and re-handshaking
         let tunn_timer = Arc::clone(&tunn);
         let udp_timer = Arc::clone(&udp_socket);
+        let mut timer_shutdown = shutdown_rx.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_millis(250));
             let mut buf = [0u8; 2048];
             loop {
-                interval.tick().await;
-                let mut t = tunn_timer.lock().await;
-                let res = t.update_timers(&mut buf);
-                if let TunnResult::WriteToNetwork(packet) = res {
-                    let _ = udp_timer.send(packet).await;
+                tokio::select! {
+                    _ = interval.tick() => {
+                        let mut t = tunn_timer.lock().await;
+                        let res = t.update_timers(&mut buf);
+                        if let TunnResult::WriteToNetwork(packet) = res {
+                            let _ = udp_timer.send(packet).await;
+                        }
+                    }
+                    _ = timer_shutdown.changed() => break,
                 }
             }
         });
@@ -96,13 +103,19 @@ impl WireguardSession {
                     let _ = udp_encap.send(packet).await;
                 }
             }
+            // Netstack exited (tunnel rotated/closed): stop timer and recv loops.
+            let _ = shutdown_tx.send(true);
         });
 
         // Main loop: receive UDP packets -> decapsulate -> send plain IP packet to channel
         let mut recv_udp_buf = [0u8; 4096];
         let mut decaps_buf = [0u8; 4096];
         loop {
-            match udp_socket.recv(&mut recv_udp_buf).await {
+            let recv_res = tokio::select! {
+                res = udp_socket.recv(&mut recv_udp_buf) => res,
+                _ = shutdown_rx.changed() => return Ok(()),
+            };
+            match recv_res {
                 Ok(n) => {
                     let mut t = tunn.lock().await;
                     let res = t.decapsulate(None, &recv_udp_buf[..n], &mut decaps_buf);

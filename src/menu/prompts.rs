@@ -318,7 +318,7 @@ impl MenuPrompts {
                 0
             }
         };
-        let best_server = match client.get_best_logical_server(&uid, &access_token, &country, tier).await {
+        let best_server = match client.get_best_logical_server(&uid, &access_token, &country, tier, None).await {
             Ok(s) => s,
             Err(e) => {
                 println!("{}", format!("Server lookup failed: {}", e).red());

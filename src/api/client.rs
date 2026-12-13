@@ -286,6 +286,8 @@ pub struct LogicalServer {
     pub exit_country: String,
     #[serde(rename = "Tier", default)]
     pub tier: Option<u8>,
+    #[serde(rename = "Features", default)]
+    pub features: Option<u32>,
     #[serde(rename = "Score", default)]
     pub score: Option<f64>,
     #[serde(rename = "Load", default)]
@@ -294,6 +296,21 @@ pub struct LogicalServer {
     pub status: Option<i32>,
     #[serde(rename = "Servers", default)]
     pub servers: Option<Vec<PhysicalServer>>,
+}
+
+impl LogicalServer {
+    /// Proton ServerFeatureEnum::IPV6 = 1 << 4 (16).
+    pub fn supports_ipv6(&self) -> bool {
+        (self.features.unwrap_or(0) & 16) != 0
+    }
+
+    pub fn first_entry_ip(&self) -> Option<&str> {
+        self.servers
+            .as_ref()?
+            .iter()
+            .find(|s| s.public_key.as_ref().is_some_and(|k| !k.is_empty()))
+            .map(|s| s.entry_ip.as_str())
+    }
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -624,6 +641,7 @@ impl ProtonApiClient {
         access_token: &str,
         target_country: &str,
         max_tier: u8,
+        exclude_endpoint: Option<&str>,
     ) -> Result<LogicalServer, String> {
         let country_upper = target_country.trim().to_uppercase();
         let url = format!("{}/vpn/v1/logicals", PROTON_API_BASE);
@@ -666,10 +684,7 @@ impl ProtonApiClient {
                 s.exit_country.to_uppercase() == country_upper
                     && s.tier.unwrap_or(0) <= max_tier
                     && s.status.unwrap_or(1) == 1
-                    && s.servers
-                        .as_ref()
-                        .map(|srv| !srv.is_empty())
-                        .unwrap_or(false)
+                    && s.first_entry_ip().is_some()
             })
             .collect();
 
@@ -682,10 +697,7 @@ impl ProtonApiClient {
                 .filter(|s| {
                     s.exit_country.to_uppercase() == country_upper
                         && s.status.unwrap_or(1) == 1
-                        && s.servers
-                            .as_ref()
-                            .map(|srv| !srv.is_empty())
-                            .unwrap_or(false)
+                        && s.first_entry_ip().is_some()
                 })
                 .collect();
 
@@ -699,7 +711,30 @@ impl ProtonApiClient {
             }
         }
 
-        // Sort by load score (lowest is least loaded)
+        // During rotation, avoid picking the same failed endpoint if alternatives exist.
+        if let Some(excluded) = exclude_endpoint {
+            let excluded_ip = excluded.split(':').next().unwrap_or(excluded);
+            let filtered: Vec<LogicalServer> = candidates
+                .iter()
+                .filter(|s| s.first_entry_ip() != Some(excluded_ip))
+                .cloned()
+                .collect();
+            if !filtered.is_empty() {
+                candidates = filtered;
+            }
+        }
+
+        // Prefer IPv6-capable servers when available in the country.
+        let ipv6_pool: Vec<LogicalServer> = candidates
+            .iter()
+            .filter(|s| s.supports_ipv6())
+            .cloned()
+            .collect();
+        if !ipv6_pool.is_empty() {
+            candidates = ipv6_pool;
+        }
+
+        // Pre-sort by load/score, then probe TCP RTT on the top 8 to pick lowest latency.
         candidates.sort_by(|a, b| {
             let score_a = a.score.or(a.load).unwrap_or(50.0);
             let score_b = b.score.or(b.load).unwrap_or(50.0);
@@ -708,7 +743,27 @@ impl ProtonApiClient {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
 
-        Ok(candidates.remove(0))
+        let probe_count = candidates.len().min(8);
+        let mut handles = Vec::with_capacity(probe_count);
+        for (idx, srv) in candidates.iter().take(probe_count).enumerate() {
+            let ip = srv.first_entry_ip().unwrap_or_default().to_string();
+            handles.push(tokio::spawn(async move {
+                (idx, probe_tcp_rtt(&ip, 443, Duration::from_millis(1500)).await)
+            }));
+        }
+
+        let mut best_idx = 0usize;
+        let mut best_rtt = Duration::MAX;
+        for h in handles {
+            if let Ok((idx, Some(rtt))) = h.await {
+                if rtt < best_rtt {
+                    best_rtt = rtt;
+                    best_idx = idx;
+                }
+            }
+        }
+
+        Ok(candidates.remove(best_idx))
     }
 
     // -- WireGuard ----------------------------------------------------------
@@ -892,6 +947,18 @@ fn verify_server_proof(resp: &AuthResponse, proofs: &SrpProofs) -> Result<(), Au
     Ok(())
 }
 
+/// Measures 1-RTT network latency to a candidate Proton server IP without root.
+/// Both TCP SYN-ACK (Ok) and TCP RST (ConnectionRefused) take exactly 1 RTT.
+async fn probe_tcp_rtt(ip: &str, port: u16, timeout: Duration) -> Option<Duration> {
+    let addr: std::net::SocketAddr = format!("{}:{}", ip, port).parse().ok()?;
+    let start = std::time::Instant::now();
+    match tokio::time::timeout(timeout, tokio::net::TcpStream::connect(addr)).await {
+        Ok(Ok(_)) => Some(start.elapsed()),
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => Some(start.elapsed()),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod version_tests {
     use super::*;
@@ -934,5 +1001,19 @@ mod version_tests {
             AuthErrorKind::StaleClient
         );
         assert!(AuthError::from_code(2028, None).is_account_limited());
+    }
+
+    #[test]
+    fn ipv6_feature_flag_is_detected() {
+        let with_v6: LogicalServer = serde_json::from_str(
+            r#"{"Name":"NL-FREE#1","ExitCountry":"NL","Features":20}"#,
+        )
+        .unwrap();
+        let without_v6: LogicalServer = serde_json::from_str(
+            r#"{"Name":"NL-FREE#2","ExitCountry":"NL","Features":4}"#,
+        )
+        .unwrap();
+        assert!(with_v6.supports_ipv6());
+        assert!(!without_v6.supports_ipv6());
     }
 }

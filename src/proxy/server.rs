@@ -1,7 +1,7 @@
 use crate::proxy::auth::{AuthPolicy, Socks5Auth};
 use crate::proxy::router::ProxyRouter;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
@@ -95,20 +95,29 @@ impl Socks5Server {
                 stream.read_exact(&mut domain_bytes).await?;
                 let domain = String::from_utf8_lossy(&domain_bytes).to_string();
 
-                // Resolve hostname (prefer IPv4 since the userspace netstack is IPv4-only)
+                // Resolve hostname (prefer IPv4 so IPv4-only Proton servers work; fall back to IPv6)
                 match tokio::net::lookup_host(format!("{}:80", domain)).await {
-                    Ok(mut addrs) => match addrs.find(|a| a.is_ipv4()) {
-                        Some(addr) => addr.ip(),
-                        None => {
-                            stream.write_all(&[0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await?;
-                            return Err(io::Error::new(io::ErrorKind::NotFound, "No IPv4 address for host"));
+                    Ok(addrs) => {
+                        let list: Vec<SocketAddr> = addrs.collect();
+                        match list.iter().find(|a| a.is_ipv4()).or_else(|| list.first()) {
+                            Some(addr) => addr.ip(),
+                            None => {
+                                stream.write_all(&[0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await?;
+                                return Err(io::Error::new(io::ErrorKind::NotFound, "Host unreachable"));
+                            }
                         }
-                    },
+                    }
                     Err(_) => {
                         stream.write_all(&[0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await?;
                         return Err(io::Error::new(io::ErrorKind::NotFound, "Host unreachable"));
                     }
                 }
+            }
+            0x04 => {
+                // IPv6: 16 bytes
+                let mut ip_bytes = [0u8; 16];
+                stream.read_exact(&mut ip_bytes).await?;
+                IpAddr::V6(Ipv6Addr::from(ip_bytes))
             }
             _ => {
                 // Address type not supported
