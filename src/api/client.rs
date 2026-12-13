@@ -587,7 +587,7 @@ impl ProtonApiClient {
     // -- VPN data -----------------------------------------------------------
 
     pub async fn get_user_tier(&self, uid: &str, access_token: &str) -> Result<u8, String> {
-        let url = format!("{}/vpn/v1/user", PROTON_API_BASE);
+        let url = format!("{}/vpn/v2", PROTON_API_BASE);
         let resp = self
             .http
             .get(&url)
@@ -605,7 +605,7 @@ impl ProtonApiClient {
 
         if !status.is_success() {
             return Err(format!(
-                "Proton API /vpn/v1/user error (HTTP {}): {}",
+                "Proton API /vpn/v2 error (HTTP {}): {}",
                 status, body
             ));
         }
