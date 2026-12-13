@@ -136,7 +136,10 @@ impl MenuPrompts {
             };
 
             match account.save(&self.config_dir) {
-                Ok(_) => println!("{}", format!("Account {} added successfully on Port {}!", id, next_port).green().bold()),
+                Ok(_) => {
+                    println!("{}", format!("Account {} added successfully on Port {}!", id, next_port).green().bold());
+                    restart_daemon_if_running();
+                }
                 Err(e) => println!("{}", format!("Failed to save account: {}", e).red()),
             }
             let _ = Text::new("Press Enter to continue...").prompt();
@@ -396,7 +399,10 @@ impl MenuPrompts {
         };
 
         match new_account.save(&self.config_dir) {
-            Ok(_) => println!("{}", format!("Account {} registered successfully on Port {}!", id, next_port).green().bold()),
+            Ok(_) => {
+                println!("{}", format!("Account {} registered successfully on Port {}!", id, next_port).green().bold());
+                restart_daemon_if_running();
+            }
             Err(e) => println!("{}", format!("Failed to save account: {}", e).red()),
         }
 
@@ -424,6 +430,7 @@ impl MenuPrompts {
             if confirm.unwrap_or(false) {
                 let _ = target.delete(&self.config_dir);
                 println!("{}", format!("Account {} deleted.", id).green());
+                restart_daemon_if_running();
             }
         }
         let _ = Text::new("Press Enter to continue...").prompt();
@@ -675,6 +682,27 @@ impl MenuPrompts {
 struct AuthLock {
     account: String,
     until: u64,
+}
+
+fn restart_daemon_if_running() {
+    #[cfg(target_os = "linux")]
+    {
+        let active = std::process::Command::new("systemctl")
+            .args(["is-active", "--quiet", "ProtonSocks"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if active {
+            let ok = std::process::Command::new("systemctl")
+                .args(["restart", "ProtonSocks"])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if ok {
+                println!("{}", "Daemon reloaded with updated accounts.".dimmed());
+            }
+        }
+    }
 }
 
 fn auth_lock_path(config_dir: &Path) -> PathBuf {

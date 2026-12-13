@@ -132,7 +132,7 @@ impl Socks5Server {
         };
 
         // 4. Connect through userspace netstack
-        let (client_tx, mut client_rx) = mpsc::channel(64);
+        let (client_tx, mut client_rx) = mpsc::channel(256);
         let to_netstack_tx = match tunnel.netstack.connect_stream(target_addr, client_tx).await {
             Ok(tx) => tx,
             Err(e) => {
@@ -146,24 +146,36 @@ impl Socks5Server {
 
         // 6. Split stream and pump data bidirectionally
         let (mut stream_reader, mut stream_writer) = stream.into_split();
+        let wake_r = tunnel.netstack.wake.clone();
+        let wake_w = tunnel.netstack.wake.clone();
 
         let reader_task = tokio::spawn(async move {
-            let mut buf = [0u8; 16384];
+            let mut buf = [0u8; 32768];
             loop {
                 match stream_reader.read(&mut buf).await {
-                    Ok(0) => break,
+                    Ok(0) => {
+                        drop(to_netstack_tx);
+                        wake_r.notify_one();
+                        break;
+                    }
                     Ok(n) => {
                         if to_netstack_tx.send(buf[..n].to_vec()).await.is_err() {
                             break;
                         }
+                        wake_r.notify_one();
                     }
-                    Err(_) => break,
+                    Err(_) => {
+                        drop(to_netstack_tx);
+                        wake_r.notify_one();
+                        break;
+                    }
                 }
             }
         });
 
         let writer_task = tokio::spawn(async move {
             while let Some(chunk) = client_rx.recv().await {
+                wake_w.notify_one();
                 if stream_writer.write_all(&chunk).await.is_err() {
                     break;
                 }

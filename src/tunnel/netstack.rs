@@ -1,12 +1,13 @@
-use smoltcp::iface::{Config, Interface, SocketSet};
+use smoltcp::iface::{Config, Interface, PollResult, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::tcp::{Socket as TcpSocket, SocketBuffer as TcpSocketBuffer, State as TcpState};
 use smoltcp::time::Instant;
 use smoltcp::wire::{HardwareAddress, IpCidr, Ipv4Address, Ipv4Cidr};
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Notify};
 
 pub struct PacketDevice {
     pub rx_queue: VecDeque<Vec<u8>>,
@@ -79,6 +80,7 @@ pub enum NetstackCommand {
 #[derive(Clone)]
 pub struct NetstackHandle {
     cmd_tx: mpsc::Sender<NetstackCommand>,
+    pub wake: Arc<Notify>,
 }
 
 impl NetstackHandle {
@@ -93,6 +95,7 @@ impl NetstackHandle {
             reply: reply_tx,
             client_data_tx,
         }).await.map_err(|e| format!("Netstack loop closed: {}", e))?;
+        self.wake.notify_one();
 
         reply_rx.await.map_err(|e| format!("Netstack dropped response: {}", e))?
     }
@@ -119,6 +122,8 @@ impl NetstackEngine {
         outbound_ip_tx: mpsc::Sender<Vec<u8>>,
     ) -> NetstackHandle {
         let (cmd_tx, mut cmd_rx) = mpsc::channel(128);
+        let wake = Arc::new(Notify::new());
+        let wake_loop = Arc::clone(&wake);
 
         tokio::spawn(async move {
             let mut device = PacketDevice {
@@ -136,123 +141,172 @@ impl NetstackEngine {
             let _ = iface.routes_mut().add_default_ipv4_route(Ipv4Address::new(10, 2, 0, 1));
 
             let mut sockets = SocketSet::new(vec![]);
-            let mut active_connections: HashMap<
-                smoltcp::iface::SocketHandle,
-                (
-                    mpsc::Receiver<Vec<u8>>, // data from client to write to socket
-                    mpsc::Sender<Vec<u8>>,   // data from socket to send to client
-                    Option<(oneshot::Sender<Result<mpsc::Sender<Vec<u8>>, String>>, mpsc::Sender<Vec<u8>>)>,
-                ),
-            > = HashMap::new();
-
+            struct ConnState {
+                client_rx: mpsc::Receiver<Vec<u8>>,
+                client_tx: mpsc::Sender<Vec<u8>>,
+                pending_tx: VecDeque<u8>,
+                pending_reply: Option<(oneshot::Sender<Result<mpsc::Sender<Vec<u8>>, String>>, mpsc::Sender<Vec<u8>>)>,
+            }
+            let mut active_connections: HashMap<smoltcp::iface::SocketHandle, ConnState> = HashMap::new();
             let mut next_ephemeral_port: u16 = 40000;
 
+            // Helper closure-style macro/block for handling a Connect command
+            let mut accept_cmd = |cmd: NetstackCommand,
+                                  iface: &mut Interface,
+                                  sockets: &mut SocketSet<'_>,
+                                  active_connections: &mut HashMap<smoltcp::iface::SocketHandle, ConnState>| {
+                match cmd {
+                    NetstackCommand::Connect { target, reply, client_data_tx } => {
+                        // 1 MiB buffers enable TCP window scaling for high-BDP VPN links.
+                        let rx_buf = TcpSocketBuffer::new(vec![0; 1_048_576]);
+                        let tx_buf = TcpSocketBuffer::new(vec![0; 1_048_576]);
+                        let mut socket = TcpSocket::new(rx_buf, tx_buf);
+
+                        let local_port = next_ephemeral_port;
+                        next_ephemeral_port = if next_ephemeral_port >= 65000 { 40000 } else { next_ephemeral_port + 1 };
+
+                        let target_ip = match target.ip() {
+                            std::net::IpAddr::V4(v4) => {
+                                let o = v4.octets();
+                                Ipv4Address::new(o[0], o[1], o[2], o[3])
+                            }
+                            _ => {
+                                let _ = reply.send(Err("IPv6 targets are not supported".to_string()));
+                                return;
+                            }
+                        };
+
+                        let remote_endpoint = (target_ip, target.port());
+                        let local_endpoint = (self.client_ip, local_port);
+
+                        if let Err(e) = socket.connect(iface.context(), remote_endpoint, local_endpoint) {
+                            let _ = reply.send(Err(format!("Socket connect error: {:?}", e)));
+                            return;
+                        }
+
+                        let handle = sockets.add(socket);
+                        let (to_netstack_tx, to_netstack_rx) = mpsc::channel(256);
+                        active_connections.insert(handle, ConnState {
+                            client_rx: to_netstack_rx,
+                            client_tx: client_data_tx,
+                            pending_tx: VecDeque::new(),
+                            pending_reply: Some((reply, to_netstack_tx)),
+                        });
+                    }
+                }
+            };
+
             loop {
-                // Drain any incoming IP packets from boringtun
+                // Drain all queued inbound IP packets and commands without waiting.
                 while let Ok(packet) = inbound_ip_rx.try_recv() {
                     device.rx_queue.push_back(packet);
                 }
-
-                // Check for new connection commands
                 while let Ok(cmd) = cmd_rx.try_recv() {
-                    match cmd {
-                        NetstackCommand::Connect { target, reply, client_data_tx } => {
-                            let rx_buf = TcpSocketBuffer::new(vec![0; 65535]);
-                            let tx_buf = TcpSocketBuffer::new(vec![0; 65535]);
-                            let mut socket = TcpSocket::new(rx_buf, tx_buf);
-
-                            let local_port = next_ephemeral_port;
-                            next_ephemeral_port = if next_ephemeral_port >= 65000 { 40000 } else { next_ephemeral_port + 1 };
-
-                            let target_ip = match target.ip() {
-                                std::net::IpAddr::V4(v4) => {
-                                    let o = v4.octets();
-                                    Ipv4Address::new(o[0], o[1], o[2], o[3])
-                                }
-                                _ => {
-                                    let _ = reply.send(Err("IPv6 targets are not supported".to_string()));
-                                    continue;
-                                }
-                            };
-
-                            let remote_endpoint = (target_ip, target.port());
-                            let local_endpoint = (self.client_ip, local_port);
-
-                            if let Err(e) = socket.connect(iface.context(), remote_endpoint, local_endpoint) {
-                                let _ = reply.send(Err(format!("Socket connect error: {:?}", e)));
-                                continue;
-                            }
-
-                            let handle = sockets.add(socket);
-                            let (to_netstack_tx, to_netstack_rx) = mpsc::channel(64);
-                            active_connections.insert(handle, (to_netstack_rx, client_data_tx, Some((reply, to_netstack_tx))));
-                        }
-                    }
+                    accept_cmd(cmd, &mut iface, &mut sockets, &mut active_connections);
                 }
 
-                // Pump data between Tokio channels and smoltcp sockets
-                let mut sockets_to_remove = Vec::new();
-                for (&handle, (client_rx, client_tx, pending_reply)) in active_connections.iter_mut() {
-                    let socket = sockets.get_mut::<TcpSocket>(handle);
+                // Poll smoltcp and pump sockets until quiescent for this batch.
+                loop {
+                    let timestamp = Instant::now();
+                    let poll_res = iface.poll(timestamp, &mut device, &mut sockets);
+                    let mut made_progress = matches!(poll_res, PollResult::SocketStateChanged);
 
-                    // Notify caller once the TCP 3-way handshake completes.
-                    if socket.state() == TcpState::Established && pending_reply.is_some() {
-                        let (reply, to_netstack_tx) = pending_reply.take().unwrap();
-                        let _ = reply.send(Ok(to_netstack_tx));
-                    }
+                    let mut sockets_to_remove = Vec::new();
+                    for (&handle, conn) in active_connections.iter_mut() {
+                        let socket = sockets.get_mut::<TcpSocket>(handle);
 
-                    // Receive data from smoltcp socket and push to client
-                    if socket.can_recv() {
-                        let _ = socket.recv(|data| {
-                            if !data.is_empty() {
-                                let _ = client_tx.try_send(data.to_vec());
-                            }
-                            (data.len(), ())
-                        });
-                    }
+                        if socket.state() == TcpState::Established && conn.pending_reply.is_some() {
+                            let (reply, to_netstack_tx) = conn.pending_reply.take().unwrap();
+                            let _ = reply.send(Ok(to_netstack_tx));
+                        }
 
-                    // Send data from client to smoltcp socket
-                    if socket.can_send() {
-                        loop {
-                            match client_rx.try_recv() {
-                                Ok(chunk) => {
-                                    let _ = socket.send_slice(&chunk);
+                        // Only read from smoltcp when client_tx has space so we never drop bytes.
+                        while socket.can_recv() && conn.client_tx.capacity() > 0 {
+                            let mut pulled = false;
+                            let _ = socket.recv(|data| {
+                                if !data.is_empty() {
+                                    let _ = conn.client_tx.try_send(data.to_vec());
+                                    pulled = true;
                                 }
-                                Err(mpsc::error::TryRecvError::Empty) => break,
-                                Err(mpsc::error::TryRecvError::Disconnected) => {
-                                    socket.close();
-                                    break;
+                                (data.len(), ())
+                            });
+                            if pulled {
+                                made_progress = true;
+                            } else {
+                                break;
+                            }
+                        }
+
+                        // Drain queued client bytes into smoltcp without discarding partial writes.
+                        if socket.can_send() {
+                            if conn.pending_tx.is_empty() {
+                                match conn.client_rx.try_recv() {
+                                    Ok(chunk) => conn.pending_tx.extend(chunk),
+                                    Err(mpsc::error::TryRecvError::Empty) => {}
+                                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                                        socket.close();
+                                        made_progress = true;
+                                    }
+                                }
+                            }
+                            while !conn.pending_tx.is_empty() && socket.can_send() {
+                                let (slice, _) = conn.pending_tx.as_slices();
+                                match socket.send_slice(slice) {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        conn.pending_tx.drain(..n);
+                                        made_progress = true;
+                                    }
+                                    Err(_) => break,
                                 }
                             }
                         }
-                    }
 
-                    // Peer finished sending and we drained the buffer: finish closing so EOF reaches the SOCKS client.
-                    if socket.state() == TcpState::CloseWait && !socket.can_recv() {
-                        socket.close();
-                    }
-
-                    // Close handling
-                    if socket.state() == TcpState::Closed || socket.state() == TcpState::TimeWait {
-                        if let Some((reply, _)) = pending_reply.take() {
-                            let _ = reply.send(Err("TCP handshake failed or timed out".to_string()));
+                        if socket.state() == TcpState::CloseWait && !socket.can_recv() {
+                            socket.close();
+                            made_progress = true;
                         }
-                        sockets_to_remove.push(handle);
+
+                        if socket.state() == TcpState::Closed || socket.state() == TcpState::TimeWait {
+                            if let Some((reply, _)) = conn.pending_reply.take() {
+                                let _ = reply.send(Err("TCP handshake failed or timed out".to_string()));
+                            }
+                            sockets_to_remove.push(handle);
+                        }
+                    }
+
+                    for handle in sockets_to_remove {
+                        active_connections.remove(&handle);
+                        sockets.remove(handle);
+                    }
+
+                    if !made_progress && device.rx_queue.is_empty() {
+                        break;
                     }
                 }
 
-                for handle in sockets_to_remove {
-                    active_connections.remove(&handle);
-                    sockets.remove(handle);
+                // Event-driven sleep: wake immediately on any packet, command, client data, or smoltcp timer.
+                let delay = iface
+                    .poll_delay(Instant::now(), &sockets)
+                    .map(|d| Duration::from_micros(d.total_micros()).min(Duration::from_millis(50)))
+                    .unwrap_or(Duration::from_millis(50));
+
+                if !delay.is_zero() {
+                    tokio::select! {
+                        biased;
+                        Some(packet) = inbound_ip_rx.recv() => {
+                            device.rx_queue.push_back(packet);
+                        }
+                        Some(cmd) = cmd_rx.recv() => {
+                            accept_cmd(cmd, &mut iface, &mut sockets, &mut active_connections);
+                        }
+                        _ = wake_loop.notified() => {}
+                        _ = tokio::time::sleep(delay) => {}
+                    }
                 }
-
-                let timestamp = Instant::now();
-                iface.poll(timestamp, &mut device, &mut sockets);
-
-                tokio::time::sleep(Duration::from_millis(5)).await;
             }
         });
 
-        NetstackHandle { cmd_tx }
+        NetstackHandle { cmd_tx, wake }
     }
 }
