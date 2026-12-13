@@ -71,9 +71,10 @@ impl MenuPrompts {
     }
 
     async fn flow_manage_accounts(&self, settings: &mut DaemonSettings, accounts: &[AccountConfig]) {
-        let options = vec!["Add Account", "Remove Account", "Back"];
+        let options = vec!["Add Account", "Rotate Server", "Remove Account", "Back"];
         match Select::new("Manage Accounts:", options).prompt() {
             Ok("Add Account") => self.flow_add_account(settings, accounts).await,
+            Ok("Rotate Server") => self.flow_rotate_server(accounts).await,
             Ok("Remove Account") => self.flow_remove_account(accounts).await,
             _ => {}
         }
@@ -422,6 +423,123 @@ impl MenuPrompts {
             Err(e) => println!("{}", format!("Failed to save account: {}", e).red()),
         }
 
+        let _ = Text::new("Press Enter to continue...").prompt();
+    }
+
+    async fn flow_rotate_server(&self, accounts: &[AccountConfig]) {
+        if accounts.is_empty() {
+            println!("{}", "No accounts available to rotate.".yellow());
+            let _ = Text::new("Press Enter to continue...").prompt();
+            return;
+        }
+
+        let items: Vec<String> = accounts
+            .iter()
+            .map(|a| format!("{} - {} ({})", a.id, a.country, a.wireguard.server_name))
+            .collect();
+        let selected = match Select::new("Select account to rotate:", items).prompt() {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+
+        let id = selected.split_whitespace().next().unwrap_or_default();
+        let Some(mut acc) = accounts.iter().find(|a| a.id == id).cloned() else {
+            return;
+        };
+
+        if acc.tokens.refresh_token.is_empty() {
+            println!("{}", "This account was imported from a .conf file and has no Proton API session to rotate.".yellow());
+            let _ = Text::new("Press Enter to continue...").prompt();
+            return;
+        }
+
+        println!("{}", format!("Rotating server for {} ({})...", acc.id, acc.country).cyan());
+        let client = ProtonApiClient::new(&self.config_dir).await;
+        let now = unix_now();
+
+        let needs_refresh = acc
+            .expires_at
+            .map(|exp| exp <= now + 1800)
+            .unwrap_or(true);
+        if needs_refresh {
+            match client
+                .refresh_session(&acc.tokens.uid, &acc.tokens.refresh_token)
+                .await
+            {
+                Ok(session) => {
+                    if let Some(t) = session.access_token {
+                        acc.tokens.access_token = t;
+                    }
+                    if let Some(t) = session.refresh_token {
+                        acc.tokens.refresh_token = t;
+                    }
+                    acc.expires_at = session
+                        .expires_in
+                        .and_then(|s| u64::try_from(s).ok())
+                        .map(|s| now + s);
+                }
+                Err(e) => {
+                    println!("{}", format!("Session refresh failed: {}", e).red());
+                    let _ = Text::new("Press Enter to continue...").prompt();
+                    return;
+                }
+            }
+        }
+
+        let best = match client
+            .get_best_logical_server(
+                &acc.tokens.uid,
+                &acc.tokens.access_token,
+                &acc.country,
+                acc.tier,
+                Some(&acc.wireguard.server_endpoint),
+            )
+            .await
+        {
+            Ok(s) => s,
+            Err(e) => {
+                println!("{}", format!("Server lookup failed: {}", e).red());
+                let _ = Text::new("Press Enter to continue...").prompt();
+                return;
+            }
+        };
+
+        let ipv6_flag = best.supports_ipv6();
+        let Some(phys) = best
+            .servers
+            .and_then(|mut srvs| {
+                srvs.drain(..)
+                    .find(|s| s.public_key.as_ref().is_some_and(|k| !k.is_empty()))
+            })
+        else {
+            println!("{}", "No valid physical server found.".red());
+            let _ = Text::new("Press Enter to continue...").prompt();
+            return;
+        };
+
+        let old_name = acc.wireguard.server_name.clone();
+        acc.wireguard.server_name = best.name;
+        acc.wireguard.server_endpoint = format!("{}:51820", phys.entry_ip);
+        acc.wireguard.server_public_key = phys.public_key.unwrap_or_default();
+
+        match acc.save(&self.config_dir) {
+            Ok(_) => {
+                println!(
+                    "{}",
+                    format!(
+                        "Rotated {}: {} -> {} (IPv6: {})",
+                        acc.id,
+                        old_name,
+                        acc.wireguard.server_name,
+                        if ipv6_flag { "yes" } else { "no" }
+                    )
+                    .green()
+                    .bold()
+                );
+                restart_daemon_if_running();
+            }
+            Err(e) => println!("{}", format!("Failed to save rotated account: {}", e).red()),
+        }
         let _ = Text::new("Press Enter to continue...").prompt();
     }
 
