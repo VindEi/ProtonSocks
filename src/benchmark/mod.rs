@@ -47,7 +47,7 @@ impl BenchmarkRunner {
 
         // Speed test
         let (speed_mbps, speed_display) = if test_speed && ping_ms.is_some() {
-            let speed_timeout = Duration::from_secs(10);
+            let speed_timeout = Duration::from_secs(20);
             match ThroughputProbe::measure(proxy_host, account.port, speed_timeout).await {
                 Ok(mbps) => (Some(mbps), format!("{:.2} Mbps", mbps)),
                 Err(_) => (None, "N/A".to_string()),

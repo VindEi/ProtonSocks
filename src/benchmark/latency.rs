@@ -15,8 +15,6 @@ impl LatencyProbe {
         timeout: Duration,
     ) -> Result<u64, String> {
         tokio::time::timeout(timeout, async {
-            let start = Instant::now();
-
             let mut stream = TcpStream::connect(format!("{}:{}", proxy_host, proxy_port)).await
                 .map_err(|e| format!("Proxy connection failed: {}", e))?;
 
@@ -65,7 +63,8 @@ impl LatencyProbe {
                 _ => {}
             }
 
-            // 3. Send HTTP HEAD /generate_204
+            // 3. Measure a single HTTP RTT over the already-established tunnel connection
+            let start = Instant::now();
             let http_req = format!(
                 "HEAD /generate_204 HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
                 Self::TARGET_DOMAIN

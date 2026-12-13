@@ -443,7 +443,7 @@ impl MenuPrompts {
             return;
         }
 
-        let test_speed = Confirm::new("Include throughput speed test (1MB payload)?")
+        let test_speed = Confirm::new("Include throughput speed test (10MB payload)?")
             .with_default(true)
             .prompt()
             .unwrap_or(false);
