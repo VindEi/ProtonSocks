@@ -162,10 +162,12 @@ impl NetstackEngine {
                                   active_connections: &mut HashMap<smoltcp::iface::SocketHandle, ConnState>| {
                 match cmd {
                     NetstackCommand::Connect { target, reply, client_data_tx } => {
-                        // 1 MiB buffers enable TCP window scaling for high-BDP VPN links.
-                        let rx_buf = TcpSocketBuffer::new(vec![0; 1_048_576]);
-                        let tx_buf = TcpSocketBuffer::new(vec![0; 1_048_576]);
+                        // 256 KiB RX / 64 KiB TX keeps per-socket RAM low while preserving download throughput.
+                        let rx_buf = TcpSocketBuffer::new(vec![0; 262_144]);
+                        let tx_buf = TcpSocketBuffer::new(vec![0; 65_536]);
                         let mut socket = TcpSocket::new(rx_buf, tx_buf);
+                        socket.set_timeout(Some(smoltcp::time::Duration::from_secs(60)));
+                        socket.set_keep_alive(Some(smoltcp::time::Duration::from_secs(30)));
 
                         let local_port = next_ephemeral_port;
                         next_ephemeral_port = if next_ephemeral_port >= 65000 { 40000 } else { next_ephemeral_port + 1 };
@@ -193,7 +195,7 @@ impl NetstackEngine {
                         }
 
                         let handle = sockets.add(socket);
-                        let (to_netstack_tx, to_netstack_rx) = mpsc::channel(256);
+                        let (to_netstack_tx, to_netstack_rx) = mpsc::channel(16);
                         active_connections.insert(handle, ConnState {
                             client_rx: to_netstack_rx,
                             client_tx: client_data_tx,
@@ -223,20 +225,31 @@ impl NetstackEngine {
                     for (&handle, conn) in active_connections.iter_mut() {
                         let socket = sockets.get_mut::<TcpSocket>(handle);
 
+                        // Client closed its read half: abort immediately so dead sockets don't hold buffers.
+                        if conn.client_tx.is_closed() {
+                            socket.abort();
+                            if let Some((reply, _)) = conn.pending_reply.take() {
+                                let _ = reply.send(Err("Client disconnected".to_string()));
+                            }
+                            sockets_to_remove.push(handle);
+                            continue;
+                        }
+
                         if socket.state() == TcpState::Established && conn.pending_reply.is_some() {
                             let (reply, to_netstack_tx) = conn.pending_reply.take().unwrap();
                             let _ = reply.send(Ok(to_netstack_tx));
                         }
 
-                        // Only read from smoltcp when client_tx has space so we never drop bytes.
+                        // Only read from smoltcp when client_tx has space; cap chunks to 16 KiB to bound channel RAM.
                         while socket.can_recv() && conn.client_tx.capacity() > 0 {
                             let mut pulled = false;
                             let _ = socket.recv(|data| {
-                                if !data.is_empty() {
-                                    let _ = conn.client_tx.try_send(data.to_vec());
+                                let take = data.len().min(16_384);
+                                if take > 0 {
+                                    let _ = conn.client_tx.try_send(data[..take].to_vec());
                                     pulled = true;
                                 }
-                                (data.len(), ())
+                                (take, ())
                             });
                             if pulled {
                                 made_progress = true;
@@ -252,8 +265,10 @@ impl NetstackEngine {
                                     Ok(chunk) => conn.pending_tx.extend(chunk),
                                     Err(mpsc::error::TryRecvError::Empty) => {}
                                     Err(mpsc::error::TryRecvError::Disconnected) => {
-                                        socket.close();
-                                        made_progress = true;
+                                        if matches!(socket.state(), TcpState::Established | TcpState::CloseWait) {
+                                            socket.close();
+                                            made_progress = true;
+                                        }
                                     }
                                 }
                             }
@@ -322,5 +337,32 @@ impl NetstackEngine {
         });
 
         NetstackHandle { cmd_tx, wake }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn aborts_socket_when_client_drops_receiver() {
+        let (_inbound_tx, inbound_rx) = mpsc::channel(16);
+        let (outbound_tx, _outbound_rx) = mpsc::channel(16);
+        let handle = NetstackEngine::new("10.2.0.2/32")
+            .unwrap()
+            .spawn(inbound_rx, outbound_tx);
+
+        let (client_tx, client_rx) = mpsc::channel(16);
+        drop(client_rx);
+
+        let target: SocketAddr = "1.1.1.1:80".parse().unwrap();
+        let res = tokio::time::timeout(
+            Duration::from_secs(2),
+            handle.connect_stream(target, client_tx),
+        )
+        .await
+        .expect("netstack should reap aborted socket promptly");
+
+        assert!(res.is_err());
     }
 }

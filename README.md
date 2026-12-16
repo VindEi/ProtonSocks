@@ -1,40 +1,58 @@
 # ProtonSocks
 
-Linux daemon that exposes Proton VPN connections as local SOCKS5 proxies using userspace WireGuard.
+Pure-Rust Linux daemon that exposes one or more Proton VPN connections as local SOCKS5 proxies using userspace WireGuard.
 
-The program runs WireGuard in userspace using boringtun and smoltcp. It does not create kernel network interfaces like `wg0`, does not modify host routing tables, and does not require root network administration privileges.
+WireGuard runs entirely in userspace via `boringtun` and `smoltcp` (IPv4 and IPv6). It does not create kernel interfaces like `wg0`, does not touch host routing tables, and does not require `CAP_NET_ADMIN` (the systemd unit runs with an empty capability set).
 
-## Features
+## What it does
 
-- Userspace WireGuard. Network packets stay inside the process and route through local SOCKS5 ports.
-- Proton API integration. Handles SRP-6a login, detects free and paid tiers, and generates WireGuard keys. You can also import existing `.conf` files directly.
-- Port routing. Port 25000 routes to the account with the lowest latency or highest speed. Each configured account gets a dedicated port starting at 25001.
-- Background optimization. Every 4 hours, a background task tests latency and throughput, then assigns port 25000 to the fastest node.
-- Interface security. Listens on 127.0.0.1 by default. Binding to 0.0.0.0 requires SOCKS5 username and password authentication.
+- **Userspace WireGuard tunnels**: One `boringtun` + `smoltcp` TCP stack per configured account, exposed over local SOCKS5 (`CONNECT` only, IPv4/IPv6/domain targets).
+- **Multi-account port routing**:
+  - `base_port` (default `25000`) routes to the current best account (`best_account_id`, or the first available tunnel).
+  - Each account also gets its own dedicated port (`25001`, `25002`, ...).
+- **Proton API login or `.conf` import**:
+  - Supports Proton SRP-6a login with TOTP 2FA, detects account tier, prefers IPv6-capable servers, probes TCP RTT on top candidates, and registers a persistent WireGuard certificate.
+  - Supports importing standard WireGuard `.conf` files without logging into Proton.
+  - Caches the latest Proton client version (`appversion.json`) and enforces a 24-hour local cooldown (`auth-limited.json`) if Proton returns an account-limited error (code `2028`).
+- **Background daemon tasks**:
+  - **5-minute health check & auto-rotation**: Probes each account port every 5 minutes, immediately fails over the Auto-Best port if the current winner is down, and rotates API-backed accounts to a different server in the same country after 2 consecutive failures.
+  - **Scheduled benchmark** (default every 4 hours): Measures latency (and 10 MB download speed when `auto_best_metric` is `"speed"`) plus IPv6 reachability, then updates `best_account_id`.
+  - **6-hour session & certificate maintenance**: Refreshes Proton API access/refresh tokens and re-issues WireGuard certificates before expiry so API-backed accounts stay connected without re-logging in.
+- **Bind security**: Listens on `127.0.0.1` by default. Binding to `0.0.0.0` or `::` forces SOCKS5 username/password authentication (RFC 1929).
 
-## One-line auto installer
+> **Note**: Domain targets (`socks5h://`) are currently resolved via the host OS resolver rather than the tunnel DNS, and benchmarks/health checks currently assume no-auth SOCKS5 handshakes.
 
-Run the one-step installer directly on any Linux machine (Ubuntu, Debian, CentOS, Arch):
+## Installation (Linux)
+
+Install the latest pre-built release binary (`x86_64` or `arm64`):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/VindEi/ProtonSocks/main/install.sh | sudo bash
 ```
 
-The script automatically detects your architecture (`x86_64` or `arm64`), installs the binary to `/usr/local/bin/ProtonSocks`, creates symlinks, initializes `/etc/ProtonSocks/`, and configures the `ProtonSocks.service` systemd unit.
+To compile from source instead (installs Rust if missing):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/VindEi/ProtonSocks/main/install.sh | sudo bash -s -- --build
+```
+
+The installer places the binary at `/usr/local/bin/ProtonSocks` (symlinked as `psocks` and `proton-socks`), initializes `/etc/ProtonSocks/` (symlinked as `/etc/proton-socks`), and enables `ProtonSocks.service`.
 
 ## Configuration layout
 
-Settings and accounts are stored as plain JSON files in `/etc/ProtonSocks/`:
+By default, config is stored in `/etc/ProtonSocks/` on Linux (override with `--config-dir <path>` or `PROTON_SOCKS_DIR`):
 
-```
+```text
 /etc/ProtonSocks/
-├── config.json
+├── config.json          # Daemon settings
+├── appversion.json      # 24h cache of Proton client version
+├── auth-limited.json    # Created only if Proton rate-limits a login (24h cooldown)
 └── accounts/
     ├── acc_1_nl.json
     └── acc_2_us.json
 ```
 
-### Global configuration (`config.json`)
+### `config.json`
 
 ```json
 {
@@ -49,12 +67,12 @@ Settings and accounts are stored as plain JSON files in `/etc/ProtonSocks/`:
 }
 ```
 
-### Account file example (`accounts/acc_1_nl.json`)
+### `accounts/acc_1_nl.json`
 
 ```json
 {
   "id": "acc_1_nl",
-  "label": "Proton-NL",
+  "label": "Proton-NL-Tier0",
   "username": "user",
   "country": "NL",
   "tier": 0,
@@ -66,24 +84,24 @@ Settings and accounts are stored as plain JSON files in `/etc/ProtonSocks/`:
   },
   "wireguard": {
     "private_key": "...",
-    "public_key": "...",
+    "public_key": "-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----\n",
     "client_ip": "10.2.0.2/32",
     "dns": "10.2.0.1",
     "server_name": "NL-FREE#135",
     "server_public_key": "...",
     "server_endpoint": "169.150.218.65:51820"
   },
-  "created_at": 1715000000
+  "created_at": 1715000000,
+  "expires_at": 1715007200,
+  "cert_refresh_at": 1716000000
 }
 ```
 
-You can edit or delete these files directly with any text editor. The daemon reloads them on startup.
+`expires_at` and `cert_refresh_at` are `null` for `.conf` imports (which do not have a Proton API session for auto-renewal or server rotation).
 
 ## Usage
 
 ### Interactive menu
-
-Run `ProtonSocks` or `psocks` with root permissions to open the menu:
 
 ```bash
 sudo ProtonSocks
@@ -91,68 +109,54 @@ sudo ProtonSocks
 sudo psocks
 ```
 
-Menu options:
+The menu displays a live status bar (version, daemon state, account count, gateway address) and 6 actions:
 
-1. Dashboard and status
-2. Add account (API login or .conf file import)
-3. Remove account
-4. Run latency and speed test
-5. Set routing mode (latency or speed)
-6. Settings (ports, bind address, authentication)
-7. Check for updates / Update
-8. Exit
+1. **Dashboard** — Shows current settings, Auto-Best winner, and all account ports/endpoints.
+2. **Manage Accounts** — Add Account (API login or `.conf` import), Rotate Server (pick a new server using the stored API session), or Remove Account.
+3. **Benchmark** — Tests latency (ms), optional 10 MB download speed (Mbps), and IPv6 connectivity per account.
+4. **Settings** — Change base port, toggle bind address (`127.0.0.1` / `0.0.0.0`), set SOCKS5 credentials, choose Auto-Best metric (`ping` or `speed`), and set benchmark interval (hours).
+5. **Update** — Checks the latest GitHub release and updates the binary (falls back to `git pull` + `cargo build --release` if a local repo is present).
+6. **Exit**
 
-### Service management
+Account and setting changes automatically restart `ProtonSocks.service` if it is running.
 
-Control the background daemon with systemctl:
+### CLI commands
+
+```bash
+# Open interactive menu (default)
+sudo ProtonSocks [menu]
+
+# Run the proxy + background scheduler/maintenance in the foreground
+ProtonSocks --config-dir /path/to/config daemon
+
+# List configured accounts and ports
+sudo ProtonSocks list
+
+# Run latency + IPv6 benchmark (add --speed for 10 MB throughput test)
+sudo ProtonSocks benchmark --speed
+
+# Check for and install updates
+sudo ProtonSocks update
+```
+
+### Systemd service
 
 ```bash
 sudo systemctl start ProtonSocks
 sudo systemctl enable ProtonSocks
 sudo systemctl status ProtonSocks
-```
-
-Inspect daemon logs:
-
-```bash
 journalctl -u ProtonSocks -f
 ```
 
-### Command line options
+## Testing with `curl`
 
 ```bash
-# Open interactive menu
-sudo ProtonSocks
-
-# Check for updates and rebuild
-sudo ProtonSocks update
-
-# Run daemon directly in the terminal
-sudo ProtonSocks daemon
-
-# Run latency and speed tests across accounts
-sudo ProtonSocks benchmark --speed
-
-# List configured accounts and ports
-sudo ProtonSocks list
-```
-
-## Testing connection with curl
-
-Test the auto-routing gateway on port 25000:
-
-```bash
+# Auto-Best gateway (port 25000)
 curl -x socks5h://127.0.0.1:25000 https://ipinfo.io/json
-```
 
-Test a specific country gateway on port 25001:
-
-```bash
+# Dedicated account port (e.g. 25001)
 curl -x socks5h://127.0.0.1:25001 https://ipinfo.io/json
-```
 
-With authentication (if enabled):
-
-```bash
+# With authentication enabled
 curl -x socks5h://username:password@127.0.0.1:25000 https://ipinfo.io/json
 ```

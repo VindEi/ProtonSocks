@@ -141,7 +141,7 @@ impl Socks5Server {
         };
 
         // 4. Connect through userspace netstack
-        let (client_tx, mut client_rx) = mpsc::channel(256);
+        let (client_tx, mut client_rx) = mpsc::channel(16);
         let to_netstack_tx = match tunnel.netstack.connect_stream(target_addr, client_tx).await {
             Ok(tx) => tx,
             Err(e) => {
@@ -149,52 +149,62 @@ impl Socks5Server {
                 return Err(io::Error::new(io::ErrorKind::ConnectionRefused, e));
             }
         };
+        let wake = tunnel.netstack.wake.clone();
+        drop(tunnel); // Don't keep an old tunnel alive across server rotation.
 
         // 5. Send success response
         stream.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await?;
 
-        // 6. Split stream and pump data bidirectionally
+        // 6. Split stream and pump data bidirectionally (cancelling the other side on disconnect)
         let (mut stream_reader, mut stream_writer) = stream.into_split();
-        let wake_r = tunnel.netstack.wake.clone();
-        let wake_w = tunnel.netstack.wake.clone();
 
-        let reader_task = tokio::spawn(async move {
-            let mut buf = [0u8; 32768];
-            loop {
-                match stream_reader.read(&mut buf).await {
-                    Ok(0) => {
-                        drop(to_netstack_tx);
-                        wake_r.notify_one();
-                        break;
-                    }
-                    Ok(n) => {
-                        if to_netstack_tx.send(buf[..n].to_vec()).await.is_err() {
-                            break;
+        {
+            let reader = async {
+                let mut buf = [0u8; 16384];
+                loop {
+                    match stream_reader.read(&mut buf).await {
+                        Ok(0) => {
+                            drop(to_netstack_tx);
+                            wake.notify_one();
+                            return Ok::<(), ()>(());
                         }
-                        wake_r.notify_one();
+                        Ok(n) => {
+                            if to_netstack_tx.send(buf[..n].to_vec()).await.is_err() {
+                                return Err(());
+                            }
+                            wake.notify_one();
+                        }
+                        Err(_) => {
+                            drop(to_netstack_tx);
+                            wake.notify_one();
+                            return Err(());
+                        }
                     }
-                    Err(_) => {
-                        drop(to_netstack_tx);
-                        wake_r.notify_one();
+                }
+            };
+
+            let writer = async {
+                while let Some(chunk) = client_rx.recv().await {
+                    wake.notify_one();
+                    if stream_writer.write_all(&chunk).await.is_err() {
                         break;
                     }
                 }
-            }
-        });
+            };
 
-        let writer_task = tokio::spawn(async move {
-            while let Some(chunk) = client_rx.recv().await {
-                wake_w.notify_one();
-                if stream_writer.write_all(&chunk).await.is_err() {
-                    break;
+            tokio::pin!(reader);
+            tokio::pin!(writer);
+            tokio::select! {
+                res = &mut reader => {
+                    if res.is_ok() {
+                        writer.await;
+                    }
                 }
+                _ = &mut writer => {}
             }
-        });
-
-        tokio::select! {
-            _ = reader_task => {},
-            _ = writer_task => {},
         }
+        // Wake netstack after both channel halves are dropped so it reaps the socket immediately.
+        wake.notify_one();
 
         Ok(())
     }

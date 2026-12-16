@@ -15,8 +15,8 @@ pub struct AccountTunnel {
 
 impl AccountTunnel {
     pub async fn start(account_id: String, config: WireguardConfig) -> Result<Self, String> {
-        let (outbound_ip_tx, outbound_ip_rx) = mpsc::channel(2048);
-        let (inbound_ip_tx, inbound_ip_rx) = mpsc::channel(2048);
+        let (outbound_ip_tx, outbound_ip_rx) = mpsc::channel(256);
+        let (inbound_ip_tx, inbound_ip_rx) = mpsc::channel(256);
 
         let netstack_engine = NetstackEngine::new(&config.client_ip)?;
         let netstack = netstack_engine.spawn(inbound_ip_rx, outbound_ip_tx);
