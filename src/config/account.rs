@@ -107,4 +107,16 @@ impl AccountConfig {
         }
         candidate
     }
+
+    pub fn next_id(accounts: &[Self], country: &str) -> String {
+        let suffix = country.trim().to_lowercase();
+        let mut n = 1usize;
+        loop {
+            let candidate = format!("acc_{}_{}", n, suffix);
+            if !accounts.iter().any(|a| a.id == candidate) {
+                return candidate;
+            }
+            n += 1;
+        }
+    }
 }

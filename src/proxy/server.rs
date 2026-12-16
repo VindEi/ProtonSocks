@@ -79,6 +79,15 @@ impl Socks5Server {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "Command not supported"));
         }
 
+        // 3. Find tunnel for port (before domain resolution so DNS goes through the tunnel)
+        let tunnel = match router.get_tunnel_for_port(listen_port).await {
+            Some(t) => t,
+            None => {
+                stream.write_all(&[0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await?;
+                return Err(io::Error::new(io::ErrorKind::ConnectionRefused, "No active tunnel for port"));
+            }
+        };
+
         let atyp = req_header[3];
         let target_ip: IpAddr = match atyp {
             0x01 => {
@@ -95,21 +104,20 @@ impl Socks5Server {
                 stream.read_exact(&mut domain_bytes).await?;
                 let domain = String::from_utf8_lossy(&domain_bytes).to_string();
 
-                // Resolve hostname (prefer IPv4 so IPv4-only Proton servers work; fall back to IPv6)
-                match tokio::net::lookup_host(format!("{}:80", domain)).await {
-                    Ok(addrs) => {
-                        let list: Vec<SocketAddr> = addrs.collect();
-                        match list.iter().find(|a| a.is_ipv4()).or_else(|| list.first()) {
-                            Some(addr) => addr.ip(),
-                            None => {
-                                stream.write_all(&[0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await?;
-                                return Err(io::Error::new(io::ErrorKind::NotFound, "Host unreachable"));
-                            }
+                if let Ok(ip) = domain.parse::<IpAddr>() {
+                    ip
+                } else {
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(8),
+                        tunnel.netstack.resolve_host(&domain),
+                    )
+                    .await
+                    {
+                        Ok(Ok(ip)) => ip,
+                        _ => {
+                            stream.write_all(&[0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await?;
+                            return Err(io::Error::new(io::ErrorKind::NotFound, "Host unreachable"));
                         }
-                    }
-                    Err(_) => {
-                        stream.write_all(&[0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await?;
-                        return Err(io::Error::new(io::ErrorKind::NotFound, "Host unreachable"));
                     }
                 }
             }
@@ -130,15 +138,6 @@ impl Socks5Server {
         stream.read_exact(&mut port_bytes).await?;
         let target_port = u16::from_be_bytes(port_bytes);
         let target_addr = SocketAddr::new(target_ip, target_port);
-
-        // 3. Find tunnel for port
-        let tunnel = match router.get_tunnel_for_port(listen_port).await {
-            Some(t) => t,
-            None => {
-                stream.write_all(&[0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await?;
-                return Err(io::Error::new(io::ErrorKind::ConnectionRefused, "No active tunnel for port"));
-            }
-        };
 
         // 4. Connect through userspace netstack
         let (client_tx, mut client_rx) = mpsc::channel(16);

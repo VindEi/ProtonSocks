@@ -79,6 +79,12 @@ fn test_modular_account_lifecycle() {
     let next = AccountConfig::next_available_port(&all, 25000);
     assert_eq!(next, 25002);
 
+    // Account ID collision avoidance
+    let mut acc2 = account.clone();
+    acc2.id = "acc_2_nl".to_string();
+    assert_eq!(AccountConfig::next_id(&[acc2], "NL"), "acc_1_nl");
+    assert_eq!(AccountConfig::next_id(&all, "NL"), "acc_2_nl");
+
     // Delete
     account.delete(config_dir).unwrap();
     let remaining = AccountConfig::load_all(config_dir);

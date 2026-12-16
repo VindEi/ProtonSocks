@@ -119,7 +119,7 @@ impl MenuPrompts {
                 Err(_) => return,
             };
 
-            let id = format!("acc_{}_{}", accounts.len() + 1, country.to_lowercase());
+            let id = AccountConfig::next_id(accounts, &country);
             let account = AccountConfig {
                 id: id.clone(),
                 label: format!("Proton-{}", country),
@@ -383,7 +383,7 @@ impl MenuPrompts {
             .or(cert_resp.expiration_time)
             .and_then(|t| u64::try_from(t).ok());
 
-        let id = format!("acc_{}_{}", accounts.len() + 1, country.to_lowercase());
+        let id = AccountConfig::next_id(accounts, &country);
         let new_account = AccountConfig {
             id: id.clone(),
             label: format!("Proton-{}-Tier{}", country, tier),
@@ -583,8 +583,13 @@ impl MenuPrompts {
             .unwrap_or(false);
 
         println!("{}", "Running live benchmarks across all active accounts...".cyan());
-        let proxy_host = if settings.bind_address == "0.0.0.0" { "127.0.0.1" } else { &settings.bind_address };
-        let results = BenchmarkRunner::run_all(accounts, proxy_host, test_speed).await;
+        let results = BenchmarkRunner::run_all(
+            accounts,
+            settings.local_proxy_host(),
+            settings.socks_auth(),
+            test_speed,
+        )
+        .await;
 
         MenuViews::render_benchmarks(&results);
         let _ = Text::new("Press Enter to continue...").prompt();
@@ -724,7 +729,7 @@ impl MenuPrompts {
                 "https://github.com/VindEi/ProtonSocks/releases/latest/download/{}",
                 asset_name
             );
-            let tmp_bin = "/tmp/ProtonSocks_update";
+            let tmp_bin = "/usr/local/bin/ProtonSocks.tmp";
             let status = std::process::Command::new("curl")
                 .args(["-sLf", &download_url, "-o", tmp_bin])
                 .status();
@@ -732,7 +737,12 @@ impl MenuPrompts {
             match status {
                 Ok(s) if s.success() => {
                     let _ = std::process::Command::new("chmod").args(["755", tmp_bin]).status();
-                    let _ = std::process::Command::new("mv").args([tmp_bin, "/usr/local/bin/ProtonSocks"]).status();
+                    if let Err(e) = std::fs::rename(tmp_bin, "/usr/local/bin/ProtonSocks") {
+                        let _ = std::fs::remove_file(tmp_bin);
+                        println!("{}", format!("Failed to install binary: {}", e).red());
+                        let _ = Text::new("Press Enter to continue...").prompt();
+                        return;
+                    }
                     let _ = std::process::Command::new("ln").args(["-sf", "/usr/local/bin/ProtonSocks", "/usr/local/bin/psocks"]).status();
                     let _ = std::process::Command::new("systemctl").args(["restart", "ProtonSocks"]).status();
                     println!(
@@ -835,10 +845,21 @@ impl MenuPrompts {
                 let src_bin = repo_dir.join("target/release/ProtonSocks");
 
                 if src_bin.exists() {
-                    let _ = std::fs::copy(&src_bin, "/usr/local/bin/ProtonSocks");
+                    let tmp_bin = "/usr/local/bin/ProtonSocks.tmp";
+                    if let Err(e) = std::fs::copy(&src_bin, tmp_bin) {
+                        println!("{}", format!("Failed to stage binary: {}", e).red());
+                        let _ = Text::new("Press Enter to continue...").prompt();
+                        return;
+                    }
                     let _ = std::process::Command::new("chmod")
-                        .args(["755", "/usr/local/bin/ProtonSocks"])
+                        .args(["755", tmp_bin])
                         .status();
+                    if let Err(e) = std::fs::rename(tmp_bin, "/usr/local/bin/ProtonSocks") {
+                        let _ = std::fs::remove_file(tmp_bin);
+                        println!("{}", format!("Failed to install binary: {}", e).red());
+                        let _ = Text::new("Press Enter to continue...").prompt();
+                        return;
+                    }
                     let _ = std::process::Command::new("ln")
                         .args(["-sf", "/usr/local/bin/ProtonSocks", "/usr/local/bin/psocks"])
                         .status();

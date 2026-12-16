@@ -18,9 +18,7 @@ WireGuard runs entirely in userspace via `boringtun` and `smoltcp` (IPv4 and IPv
   - **5-minute health check & auto-rotation**: Probes each account port every 5 minutes, immediately fails over the Auto-Best port if the current winner is down, and rotates API-backed accounts to a different server in the same country after 2 consecutive failures.
   - **Scheduled benchmark** (default every 4 hours): Measures latency (and 10 MB download speed when `auto_best_metric` is `"speed"`) plus IPv6 reachability, then updates `best_account_id`.
   - **6-hour session & certificate maintenance**: Refreshes Proton API access/refresh tokens and re-issues WireGuard certificates before expiry so API-backed accounts stay connected without re-logging in.
-- **Bind security**: Listens on `127.0.0.1` by default. Binding to `0.0.0.0` or `::` forces SOCKS5 username/password authentication (RFC 1929).
-
-> **Note**: Domain targets (`socks5h://`) are currently resolved via the host OS resolver rather than the tunnel DNS, and benchmarks/health checks currently assume no-auth SOCKS5 handshakes.
+- **Bind security**: Listens on `127.0.0.1` by default. Binding to `0.0.0.0` or `::` forces SOCKS5 username/password authentication (RFC 1929). Domain targets (`socks5h://`) are resolved through the tunnel DNS (`10.2.0.1`), and benchmarks/health checks authenticate automatically when SOCKS5 auth is enabled.
 
 ## Installation (Linux)
 

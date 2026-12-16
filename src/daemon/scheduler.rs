@@ -43,17 +43,14 @@ impl DaemonScheduler {
                     continue;
                 }
 
-                let proxy_host = if settings.bind_address == "0.0.0.0" {
-                    "127.0.0.1"
-                } else {
-                    &settings.bind_address
-                };
+                let proxy_host = settings.local_proxy_host();
+                let auth = settings.socks_auth();
 
                 let mut healthy: Vec<(u64, String)> = Vec::new();
                 let mut failed_accounts: Vec<AccountConfig> = Vec::new();
 
-                for acc in accounts {
-                    match LatencyProbe::measure(proxy_host, acc.port, Duration::from_secs(5)).await {
+                for acc in &accounts {
+                    match LatencyProbe::measure(proxy_host, acc.port, auth, Duration::from_secs(5)).await {
                         Ok(ms) => {
                             failures.insert(acc.id.clone(), 0);
                             healthy.push((ms, acc.id.clone()));
@@ -66,7 +63,7 @@ impl DaemonScheduler {
                                 acc.id, acc.wireguard.server_name, *count, FAILURES_BEFORE_ROTATE, e
                             );
                             if *count >= FAILURES_BEFORE_ROTATE {
-                                failed_accounts.push(acc);
+                                failed_accounts.push(acc.clone());
                             }
                         }
                     }
@@ -119,14 +116,14 @@ impl DaemonScheduler {
                     continue;
                 }
 
-                let proxy_host = if settings.bind_address == "0.0.0.0" {
-                    "127.0.0.1"
-                } else {
-                    &settings.bind_address
-                };
-
                 let test_speed = settings.auto_best_metric == "speed";
-                let results = BenchmarkRunner::run_all(&accounts, proxy_host, test_speed).await;
+                let results = BenchmarkRunner::run_all(
+                    &accounts,
+                    settings.local_proxy_host(),
+                    settings.socks_auth(),
+                    test_speed,
+                )
+                .await;
 
                 if let Some(winner_id) =
                     BenchmarkRunner::pick_winner(&results, &settings.auto_best_metric)

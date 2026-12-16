@@ -18,7 +18,7 @@ impl AccountTunnel {
         let (outbound_ip_tx, outbound_ip_rx) = mpsc::channel(256);
         let (inbound_ip_tx, inbound_ip_rx) = mpsc::channel(256);
 
-        let netstack_engine = NetstackEngine::new(&config.client_ip)?;
+        let netstack_engine = NetstackEngine::new(&config.client_ip, &config.dns)?;
         let netstack = netstack_engine.spawn(inbound_ip_rx, outbound_ip_tx);
 
         let session = WireguardSession::new(config);

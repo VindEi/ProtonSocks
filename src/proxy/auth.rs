@@ -1,4 +1,5 @@
 use std::io;
+use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 #[derive(Debug, Clone)]
@@ -76,15 +77,15 @@ impl Socks5Auth {
             stream.read_exact(&mut ulen).await?;
             let mut uname = vec![0u8; ulen[0] as usize];
             stream.read_exact(&mut uname).await?;
-            let uname_str = String::from_utf8_lossy(&uname);
 
             let mut plen = [0u8; 1];
             stream.read_exact(&mut plen).await?;
             let mut passwd = vec![0u8; plen[0] as usize];
             stream.read_exact(&mut passwd).await?;
-            let passwd_str = String::from_utf8_lossy(&passwd);
 
-            if uname_str == policy.username && passwd_str == policy.password {
+            let user_ok = uname.as_slice().ct_eq(policy.username.as_bytes());
+            let pass_ok = passwd.as_slice().ct_eq(policy.password.as_bytes());
+            if bool::from(user_ok & pass_ok) {
                 // Success: 0x01, 0x00
                 stream.write_all(&[0x01, 0x00]).await?;
                 Ok(())

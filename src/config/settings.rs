@@ -45,13 +45,36 @@ impl DaemonSettings {
     pub fn load_or_default(config_dir: &Path) -> Self {
         let config_file = config_dir.join("config.json");
         if config_file.exists() {
-            if let Ok(content) = fs::read_to_string(&config_file) {
-                if let Ok(settings) = serde_json::from_str::<DaemonSettings>(&content) {
-                    return settings;
-                }
+            match fs::read_to_string(&config_file) {
+                Ok(content) => match serde_json::from_str::<DaemonSettings>(&content) {
+                    Ok(settings) => return settings,
+                    Err(e) => eprintln!(
+                        "[Config Error] Failed to parse {}: {}; using defaults.",
+                        config_file.display(),
+                        e
+                    ),
+                },
+                Err(e) => eprintln!(
+                    "[Config Error] Failed to read {}: {}; using defaults.",
+                    config_file.display(),
+                    e
+                ),
             }
         }
         Self::default()
+    }
+
+    pub fn local_proxy_host(&self) -> &str {
+        if self.is_open_interface() {
+            "127.0.0.1"
+        } else {
+            &self.bind_address
+        }
+    }
+
+    pub fn socks_auth(&self) -> Option<(&str, &str)> {
+        self.auth_required
+            .then_some((self.auth_username.as_str(), self.auth_password.as_str()))
     }
 
     pub fn save(&self, config_dir: &Path) -> std::io::Result<()> {

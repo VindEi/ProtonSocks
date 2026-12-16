@@ -77,8 +77,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("No accounts configured. Use 'ProtonSocks menu' to add one.");
                 return Ok(());
             }
-            let proxy_host = if settings.bind_address == "0.0.0.0" { "127.0.0.1" } else { &settings.bind_address };
-            let results = benchmark::BenchmarkRunner::run_all(&accounts, proxy_host, speed).await;
+            let results = benchmark::BenchmarkRunner::run_all(
+                &accounts,
+                settings.local_proxy_host(),
+                settings.socks_auth(),
+                speed,
+            )
+            .await;
             MenuViews::render_benchmarks(&results);
         }
 

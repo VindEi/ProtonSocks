@@ -1,10 +1,11 @@
 use smoltcp::iface::{Config, Interface, PollResult, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
+use smoltcp::socket::dns::{GetQueryResultError, QueryHandle, Socket as DnsSocket};
 use smoltcp::socket::tcp::{Socket as TcpSocket, SocketBuffer as TcpSocketBuffer, State as TcpState};
 use smoltcp::time::Instant;
-use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, Ipv4Address, Ipv4Cidr, Ipv6Address, Ipv6Cidr};
+use smoltcp::wire::{DnsQueryType, HardwareAddress, IpAddress, IpCidr, Ipv4Address, Ipv4Cidr, Ipv6Address, Ipv6Cidr};
 use std::collections::{HashMap, VecDeque};
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, Notify};
@@ -75,6 +76,11 @@ pub enum NetstackCommand {
         reply: oneshot::Sender<Result<mpsc::Sender<Vec<u8>>, String>>,
         client_data_tx: mpsc::Sender<Vec<u8>>,
     },
+    Resolve {
+        domain: String,
+        ipv6: bool,
+        reply: oneshot::Sender<Result<IpAddr, String>>,
+    },
 }
 
 #[derive(Clone)]
@@ -99,20 +105,43 @@ impl NetstackHandle {
 
         reply_rx.await.map_err(|e| format!("Netstack dropped response: {}", e))?
     }
+
+    /// Resolves `domain` through the tunnel's DNS server (never the host resolver, so no DNS leak).
+    /// Tries an A record first, then falls back to AAAA for IPv6-only hosts.
+    pub async fn resolve_host(&self, domain: &str) -> Result<IpAddr, String> {
+        match self.resolve_record(domain, false).await {
+            Ok(ip) => Ok(ip),
+            Err(_) => self.resolve_record(domain, true).await,
+        }
+    }
+
+    async fn resolve_record(&self, domain: &str, ipv6: bool) -> Result<IpAddr, String> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx.send(NetstackCommand::Resolve {
+            domain: domain.to_string(),
+            ipv6,
+            reply: reply_tx,
+        }).await.map_err(|e| format!("Netstack loop closed: {}", e))?;
+        self.wake.notify_one();
+
+        reply_rx.await.map_err(|e| format!("Netstack dropped DNS response: {}", e))?
+    }
 }
 
 pub struct NetstackEngine {
     client_ip: Ipv4Address,
+    dns_ip: Ipv4Address,
 }
 
 impl NetstackEngine {
-    pub fn new(client_ip_str: &str) -> Result<Self, String> {
+    pub fn new(client_ip_str: &str, dns_ip_str: &str) -> Result<Self, String> {
         let ip_part = client_ip_str.split('/').next().unwrap_or(client_ip_str);
-        let std_ip: std::net::Ipv4Addr = ip_part.parse()
+        let std_ip: Ipv4Addr = ip_part.parse()
             .map_err(|e| format!("Invalid client IP {}: {}", client_ip_str, e))?;
-        let octets = std_ip.octets();
+        let dns_std: Ipv4Addr = dns_ip_str.trim().parse().unwrap_or(Ipv4Addr::new(10, 2, 0, 1));
         Ok(Self {
-            client_ip: Ipv4Address::new(octets[0], octets[1], octets[2], octets[3]),
+            client_ip: Ipv4Address::from_octets(std_ip.octets()),
+            dns_ip: Ipv4Address::from_octets(dns_std.octets()),
         })
     }
 
@@ -146,6 +175,9 @@ impl NetstackEngine {
                 .add_default_ipv6_route(Ipv6Address::new(0x2a07, 0xb944, 0, 0, 0, 0, 0, 1));
 
             let mut sockets = SocketSet::new(vec![]);
+            let dns_servers = [IpAddress::Ipv4(self.dns_ip)];
+            let dns_handle = sockets.add(DnsSocket::new(&dns_servers, (0..16).map(|_| None).collect::<Vec<_>>()));
+            let mut pending_dns: Vec<(QueryHandle, oneshot::Sender<Result<IpAddr, String>>)> = Vec::new();
             struct ConnState {
                 client_rx: mpsc::Receiver<Vec<u8>>,
                 client_tx: mpsc::Sender<Vec<u8>>,
@@ -155,12 +187,23 @@ impl NetstackEngine {
             let mut active_connections: HashMap<smoltcp::iface::SocketHandle, ConnState> = HashMap::new();
             let mut next_ephemeral_port: u16 = 40000;
 
-            // Helper closure-style macro/block for handling a Connect command
+            // Helper closure-style macro/block for handling a Connect or Resolve command
             let mut accept_cmd = |cmd: NetstackCommand,
                                   iface: &mut Interface,
                                   sockets: &mut SocketSet<'_>,
-                                  active_connections: &mut HashMap<smoltcp::iface::SocketHandle, ConnState>| {
+                                  active_connections: &mut HashMap<smoltcp::iface::SocketHandle, ConnState>,
+                                  pending_dns: &mut Vec<(QueryHandle, oneshot::Sender<Result<IpAddr, String>>)>| {
                 match cmd {
+                    NetstackCommand::Resolve { domain, ipv6, reply } => {
+                        let qtype = if ipv6 { DnsQueryType::Aaaa } else { DnsQueryType::A };
+                        let dns_socket = sockets.get_mut::<DnsSocket>(dns_handle);
+                        match dns_socket.start_query(iface.context(), &domain, qtype) {
+                            Ok(qh) => pending_dns.push((qh, reply)),
+                            Err(e) => {
+                                let _ = reply.send(Err(format!("DNS query failed: {:?}", e)));
+                            }
+                        }
+                    }
                     NetstackCommand::Connect { target, reply, client_data_tx } => {
                         // 256 KiB RX / 64 KiB TX keeps per-socket RAM low while preserving download throughput.
                         let rx_buf = TcpSocketBuffer::new(vec![0; 262_144]);
@@ -212,7 +255,7 @@ impl NetstackEngine {
                     device.rx_queue.push_back(packet);
                 }
                 while let Ok(cmd) = cmd_rx.try_recv() {
-                    accept_cmd(cmd, &mut iface, &mut sockets, &mut active_connections);
+                    accept_cmd(cmd, &mut iface, &mut sockets, &mut active_connections, &mut pending_dns);
                 }
 
                 // Poll smoltcp and pump sockets until quiescent for this batch.
@@ -303,6 +346,30 @@ impl NetstackEngine {
                         sockets.remove(handle);
                     }
 
+                    if !pending_dns.is_empty() {
+                        let dns_socket = sockets.get_mut::<DnsSocket>(dns_handle);
+                        let mut i = 0;
+                        while i < pending_dns.len() {
+                            match dns_socket.get_query_result(pending_dns[i].0) {
+                                Ok(addrs) => {
+                                    let (_, reply) = pending_dns.swap_remove(i);
+                                    let ip = addrs.into_iter().next().map(|a| match a {
+                                        IpAddress::Ipv4(v4) => IpAddr::V4(Ipv4Addr::from(v4.octets())),
+                                        IpAddress::Ipv6(v6) => IpAddr::V6(Ipv6Addr::from(v6.octets())),
+                                    });
+                                    let _ = reply.send(ip.ok_or_else(|| "DNS returned no addresses".to_string()));
+                                    made_progress = true;
+                                }
+                                Err(GetQueryResultError::Pending) => i += 1,
+                                Err(GetQueryResultError::Failed) => {
+                                    let (_, reply) = pending_dns.swap_remove(i);
+                                    let _ = reply.send(Err("Tunnel DNS resolution failed".to_string()));
+                                    made_progress = true;
+                                }
+                            }
+                        }
+                    }
+
                     if !made_progress && device.rx_queue.is_empty() {
                         break;
                     }
@@ -325,7 +392,7 @@ impl NetstackEngine {
                         }
                         cmd = cmd_rx.recv() => {
                             match cmd {
-                                Some(cmd) => accept_cmd(cmd, &mut iface, &mut sockets, &mut active_connections),
+                                Some(cmd) => accept_cmd(cmd, &mut iface, &mut sockets, &mut active_connections, &mut pending_dns),
                                 None => break, // Tunnel handle dropped (e.g., server rotation)
                             }
                         }
@@ -348,7 +415,7 @@ mod tests {
     async fn aborts_socket_when_client_drops_receiver() {
         let (_inbound_tx, inbound_rx) = mpsc::channel(16);
         let (outbound_tx, _outbound_rx) = mpsc::channel(16);
-        let handle = NetstackEngine::new("10.2.0.2/32")
+        let handle = NetstackEngine::new("10.2.0.2/32", "10.2.0.1")
             .unwrap()
             .spawn(inbound_rx, outbound_tx);
 
@@ -364,5 +431,53 @@ mod tests {
         .expect("netstack should reap aborted socket promptly");
 
         assert!(res.is_err());
+    }
+
+    /// DNS leak guard: a hostname lookup must emit a UDP/53 packet into the tunnel
+    /// (addressed to the tunnel DNS server) and must never touch the host resolver.
+    #[tokio::test]
+    async fn dns_queries_are_sent_into_the_tunnel() {
+        let (_inbound_tx, inbound_rx) = mpsc::channel(16);
+        let (outbound_tx, mut outbound_rx) = mpsc::channel(16);
+        let handle = NetstackEngine::new("10.2.0.2/32", "10.2.0.1")
+            .unwrap()
+            .spawn(inbound_rx, outbound_tx);
+
+        let h = handle.clone();
+        tokio::spawn(async move {
+            let _ = h.resolve_host("leak-test.invalid").await;
+        });
+
+        let pkt = tokio::time::timeout(Duration::from_secs(2), outbound_rx.recv())
+            .await
+            .expect("DNS query should be emitted into the tunnel")
+            .expect("channel open");
+
+        assert_eq!(pkt[0] >> 4, 4, "IPv4 packet");
+        assert_eq!(pkt[9], 17, "UDP");
+        assert_eq!(&pkt[16..20], &[10, 2, 0, 1], "destined to tunnel DNS");
+        assert_eq!(u16::from_be_bytes([pkt[22], pkt[23]]), 53, "port 53");
+    }
+
+    #[tokio::test]
+    async fn ipv6_connect_emits_ipv6_packet_from_tunnel_address() {
+        let (_inbound_tx, inbound_rx) = mpsc::channel(16);
+        let (outbound_tx, mut outbound_rx) = mpsc::channel(16);
+        let handle = NetstackEngine::new("10.2.0.2/32", "10.2.0.1")
+            .unwrap()
+            .spawn(inbound_rx, outbound_tx);
+
+        let (client_tx, _client_rx) = mpsc::channel(16);
+        let target: SocketAddr = "[2606:4700:4700::1111]:80".parse().unwrap();
+        tokio::spawn(async move {
+            let _ = handle.connect_stream(target, client_tx).await;
+        });
+
+        let pkt = tokio::time::timeout(Duration::from_secs(2), outbound_rx.recv())
+            .await
+            .expect("IPv6 SYN should be emitted")
+            .expect("channel open");
+        assert_eq!(pkt[0] >> 4, 6, "IPv6 packet");
+        assert_eq!(&pkt[8..24], &Ipv6Addr::new(0x2a07, 0xb944, 0, 0, 0, 0, 2, 2).octets(), "src is tunnel v6 addr");
     }
 }
