@@ -74,9 +74,9 @@ impl Socks5Server {
         }
 
         if req_header[1] != 0x01 {
-            // Only CONNECT (0x01) is supported
+            // Only CONNECT (0x01) is supported; reply 0x07 quietly (clients commonly probe UDP ASSOCIATE).
             stream.write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await?;
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Command not supported"));
+            return Ok(());
         }
 
         // 3. Find tunnel for port (before domain resolution so DNS goes through the tunnel)
@@ -139,16 +139,29 @@ impl Socks5Server {
         let target_port = u16::from_be_bytes(port_bytes);
         let target_addr = SocketAddr::new(target_ip, target_port);
 
-        // 4. Connect through userspace netstack
+        // 4. Connect through userspace netstack (bounded to 15s so dead SYNs don't hoard 320 KiB sockets for 60s)
+        let wake = tunnel.netstack.wake.clone();
         let (client_tx, mut client_rx) = mpsc::channel(16);
-        let to_netstack_tx = match tunnel.netstack.connect_stream(target_addr, client_tx).await {
-            Ok(tx) => tx,
-            Err(e) => {
+        let to_netstack_tx = match tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            tunnel.netstack.connect_stream(target_addr, client_tx),
+        )
+        .await
+        {
+            Ok(Ok(tx)) => tx,
+            Ok(Err(e)) => {
+                drop(client_rx);
+                wake.notify_one();
                 stream.write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await?;
                 return Err(io::Error::new(io::ErrorKind::ConnectionRefused, e));
             }
+            Err(_) => {
+                drop(client_rx);
+                wake.notify_one();
+                stream.write_all(&[0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await?;
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "TCP connect timed out"));
+            }
         };
-        let wake = tunnel.netstack.wake.clone();
         drop(tunnel); // Don't keep an old tunnel alive across server rotation.
 
         // 5. Send success response
@@ -196,7 +209,7 @@ impl Socks5Server {
             tokio::select! {
                 res = &mut reader => {
                     if res.is_ok() {
-                        writer.await;
+                        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), writer).await;
                     }
                 }
                 _ = &mut writer => {}

@@ -48,8 +48,29 @@ enum Commands {
     Update,
 }
 
+/// Disable glibc's dynamic mmap threshold so >=32 KiB per-socket buffers are
+/// munmap'd back to the OS on close instead of sticking in the brk heap.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn configure_allocator() {
+    extern "C" {
+        fn mallopt(param: i32, value: i32) -> i32;
+    }
+    const M_TRIM_THRESHOLD: i32 = -1;
+    const M_MMAP_THRESHOLD: i32 = -3;
+    const M_ARENA_MAX: i32 = -8;
+    unsafe {
+        mallopt(M_MMAP_THRESHOLD, 32 * 1024);
+        mallopt(M_TRIM_THRESHOLD, 64 * 1024);
+        mallopt(M_ARENA_MAX, 2);
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn configure_allocator() {}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    configure_allocator();
     let cli = Cli::parse();
     let config_dir = cli.config_dir.unwrap_or_else(DaemonSettings::get_default_config_dir);
 

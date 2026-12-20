@@ -11,6 +11,8 @@ ExecStart=/usr/local/bin/ProtonSocks --config-dir /etc/ProtonSocks daemon
 Restart=on-failure
 RestartSec=5s
 LimitNOFILE=65535
+Environment=MALLOC_ARENA_MAX=2
+Environment=MALLOC_MMAP_THRESHOLD_=32768
 
 # Strict userspace sandboxing
 AmbientCapabilities=

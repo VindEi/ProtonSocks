@@ -10,6 +10,19 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, Notify};
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn trim_heap() {
+    extern "C" {
+        fn malloc_trim(pad: usize) -> i32;
+    }
+    unsafe {
+        malloc_trim(0);
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn trim_heap() {}
+
 pub struct PacketDevice {
     pub rx_queue: VecDeque<Vec<u8>>,
     pub tx_sender: mpsc::Sender<Vec<u8>>,
@@ -341,9 +354,16 @@ impl NetstackEngine {
                         }
                     }
 
+                    let removed_any = !sockets_to_remove.is_empty();
                     for handle in sockets_to_remove {
                         active_connections.remove(&handle);
                         sockets.remove(handle);
+                    }
+                    if removed_any && active_connections.is_empty() {
+                        if active_connections.capacity() > 64 {
+                            active_connections.shrink_to(16);
+                        }
+                        trim_heap();
                     }
 
                     if !pending_dns.is_empty() {
@@ -375,29 +395,54 @@ impl NetstackEngine {
                     }
                 }
 
-                // Event-driven sleep: wake immediately on any packet, command, client data, or smoltcp timer.
-                let delay = iface
-                    .poll_delay(Instant::now(), &sockets)
-                    .map(|d| Duration::from_micros(d.total_micros()).min(Duration::from_millis(50)))
-                    .unwrap_or(Duration::from_millis(50));
+                // Event-driven sleep: when smoltcp has no pending timers, wait purely on I/O events
+                // (0 idle wakeups/sec). When poll_delay is 0, back off 1 ms to prevent a 100% CPU spin.
+                let poll_delay = iface.poll_delay(Instant::now(), &sockets).map(|d| {
+                    let dur = Duration::from_micros(d.total_micros());
+                    if dur.is_zero() {
+                        Duration::from_millis(1)
+                    } else {
+                        dur.min(Duration::from_secs(5))
+                    }
+                });
 
-                if !delay.is_zero() {
-                    tokio::select! {
-                        biased;
-                        pkt = inbound_ip_rx.recv() => {
-                            match pkt {
-                                Some(packet) => device.rx_queue.push_back(packet),
-                                None => break,
+                match poll_delay {
+                    Some(delay) => {
+                        tokio::select! {
+                            biased;
+                            pkt = inbound_ip_rx.recv() => {
+                                match pkt {
+                                    Some(packet) => device.rx_queue.push_back(packet),
+                                    None => break,
+                                }
                             }
-                        }
-                        cmd = cmd_rx.recv() => {
-                            match cmd {
-                                Some(cmd) => accept_cmd(cmd, &mut iface, &mut sockets, &mut active_connections, &mut pending_dns),
-                                None => break, // Tunnel handle dropped (e.g., server rotation)
+                            cmd = cmd_rx.recv() => {
+                                match cmd {
+                                    Some(cmd) => accept_cmd(cmd, &mut iface, &mut sockets, &mut active_connections, &mut pending_dns),
+                                    None => break, // Tunnel handle dropped (e.g., server rotation)
+                                }
                             }
+                            _ = wake_loop.notified() => {}
+                            _ = tokio::time::sleep(delay) => {}
                         }
-                        _ = wake_loop.notified() => {}
-                        _ = tokio::time::sleep(delay) => {}
+                    }
+                    None => {
+                        tokio::select! {
+                            biased;
+                            pkt = inbound_ip_rx.recv() => {
+                                match pkt {
+                                    Some(packet) => device.rx_queue.push_back(packet),
+                                    None => break,
+                                }
+                            }
+                            cmd = cmd_rx.recv() => {
+                                match cmd {
+                                    Some(cmd) => accept_cmd(cmd, &mut iface, &mut sockets, &mut active_connections, &mut pending_dns),
+                                    None => break, // Tunnel handle dropped (e.g., server rotation)
+                                }
+                            }
+                            _ = wake_loop.notified() => {}
+                        }
                     }
                 }
             }

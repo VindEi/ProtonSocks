@@ -173,6 +173,8 @@ ExecStart=${BIN_TARGET} --config-dir ${CONFIG_DIR} daemon
 Restart=on-failure
 RestartSec=5s
 LimitNOFILE=65535
+Environment=MALLOC_ARENA_MAX=2
+Environment=MALLOC_MMAP_THRESHOLD_=32768
 AmbientCapabilities=
 CapabilityBoundingSet=
 NoNewPrivileges=true
