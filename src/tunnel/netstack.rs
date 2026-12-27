@@ -2,8 +2,14 @@ use smoltcp::iface::{Config, Interface, PollResult, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::dns::{GetQueryResultError, QueryHandle, Socket as DnsSocket};
 use smoltcp::socket::tcp::{Socket as TcpSocket, SocketBuffer as TcpSocketBuffer, State as TcpState};
+use smoltcp::socket::udp::{
+    PacketBuffer as UdpPacketBuffer, PacketMetadata as UdpPacketMetadata, Socket as UdpSocket,
+};
 use smoltcp::time::Instant;
-use smoltcp::wire::{DnsQueryType, HardwareAddress, IpAddress, IpCidr, Ipv4Address, Ipv4Cidr, Ipv6Address, Ipv6Cidr};
+use smoltcp::wire::{
+    DnsQueryType, HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address, Ipv4Cidr,
+    Ipv6Address, Ipv6Cidr,
+};
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
@@ -109,6 +115,10 @@ pub enum NetstackCommand {
         ipv6: bool,
         reply: oneshot::Sender<Result<IpAddr, String>>,
     },
+    OpenUdp {
+        reply: oneshot::Sender<Result<mpsc::Sender<(SocketAddr, Vec<u8>)>, String>>,
+        inbound_tx: mpsc::Sender<(SocketAddr, Vec<u8>)>,
+    },
 }
 
 #[derive(Clone)]
@@ -156,6 +166,29 @@ impl NetstackHandle {
         self.wake.notify_one();
 
         reply_rx.await.map_err(|e| format!("Netstack dropped response: {}", e))?
+    }
+
+    /// Opens a dual-stack (IPv4 + IPv6) UDP socket inside the WireGuard tunnel for SOCKS5 UDP ASSOCIATE.
+    /// Dropping the returned receiver immediately tears down the tunnel UDP socket.
+    pub async fn open_udp(
+        &self,
+    ) -> Result<(mpsc::Sender<(SocketAddr, Vec<u8>)>, mpsc::Receiver<(SocketAddr, Vec<u8>)>), String>
+    {
+        let (inbound_tx, inbound_rx) = mpsc::channel(32);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(NetstackCommand::OpenUdp {
+                reply: reply_tx,
+                inbound_tx,
+            })
+            .await
+            .map_err(|e| format!("Netstack loop closed: {}", e))?;
+        self.wake.notify_one();
+
+        let outbound_tx = reply_rx
+            .await
+            .map_err(|e| format!("Netstack dropped UDP response: {}", e))??;
+        Ok((outbound_tx, inbound_rx))
     }
 
     /// Resolves `domain` through the tunnel's DNS server (never the host resolver, so no DNS leak).
@@ -280,16 +313,55 @@ impl NetstackEngine {
                 pending_tx: VecDeque<u8>,
                 pending_reply: Option<(oneshot::Sender<Result<mpsc::Sender<Vec<u8>>, String>>, mpsc::Sender<Vec<u8>>)>,
             }
+            struct UdpState {
+                local_port: u16,
+                outbound_rx: mpsc::Receiver<(SocketAddr, Vec<u8>)>,
+                inbound_tx: mpsc::Sender<(SocketAddr, Vec<u8>)>,
+            }
             let mut active_connections: HashMap<smoltcp::iface::SocketHandle, ConnState> = HashMap::new();
+            let mut active_udp: HashMap<smoltcp::iface::SocketHandle, UdpState> = HashMap::new();
             let mut next_ephemeral_port: u16 = 40000;
+            let mut next_udp_port: u16 = 40000;
 
-            // Helper closure-style macro/block for handling a Connect or Resolve command
+            // Helper closure-style macro/block for handling Connect, Resolve, or OpenUdp commands
             let mut accept_cmd = |cmd: NetstackCommand,
                                   iface: &mut Interface,
                                   sockets: &mut SocketSet<'_>,
                                   active_connections: &mut HashMap<smoltcp::iface::SocketHandle, ConnState>,
+                                  active_udp: &mut HashMap<smoltcp::iface::SocketHandle, UdpState>,
                                   pending_dns: &mut Vec<(QueryHandle, oneshot::Sender<Result<IpAddr, String>>)>| {
                 match cmd {
+                    NetstackCommand::OpenUdp { reply, inbound_tx } => {
+                        let rx_buf = UdpPacketBuffer::new(vec![UdpPacketMetadata::EMPTY; 32], vec![0; 16_384]);
+                        let tx_buf = UdpPacketBuffer::new(vec![UdpPacketMetadata::EMPTY; 32], vec![0; 16_384]);
+                        let mut socket = UdpSocket::new(rx_buf, tx_buf);
+
+                        let mut local_port = next_udp_port;
+                        for _ in 0..25000 {
+                            next_udp_port = if next_udp_port >= 65000 { 40000 } else { next_udp_port + 1 };
+                            if !active_udp.values().any(|u| u.local_port == local_port) {
+                                break;
+                            }
+                            local_port = next_udp_port;
+                        }
+
+                        if let Err(e) = socket.bind(local_port) {
+                            let _ = reply.send(Err(format!("UDP bind error: {:?}", e)));
+                            return;
+                        }
+
+                        let handle = sockets.add(socket);
+                        let (outbound_tx, outbound_rx) = mpsc::channel(32);
+                        active_udp.insert(
+                            handle,
+                            UdpState {
+                                local_port,
+                                outbound_rx,
+                                inbound_tx,
+                            },
+                        );
+                        let _ = reply.send(Ok(outbound_tx));
+                    }
                     NetstackCommand::Resolve { domain, ipv6, reply } => {
                         let qtype = if ipv6 { DnsQueryType::Aaaa } else { DnsQueryType::A };
                         let dns_socket = sockets.get_mut::<DnsSocket>(dns_handle);
@@ -360,7 +432,7 @@ impl NetstackEngine {
                     device.rx_queue.push_back(packet);
                 }
                 while let Ok(cmd) = cmd_rx.try_recv() {
-                    accept_cmd(cmd, &mut iface, &mut sockets, &mut active_connections, &mut pending_dns);
+                    accept_cmd(cmd, &mut iface, &mut sockets, &mut active_connections, &mut active_udp, &mut pending_dns);
                 }
 
                 // Poll smoltcp and pump sockets until quiescent for this batch.
@@ -446,14 +518,71 @@ impl NetstackEngine {
                         }
                     }
 
-                    let removed_any = !sockets_to_remove.is_empty();
+                    let removed_tcp = !sockets_to_remove.is_empty();
                     for handle in sockets_to_remove {
                         active_connections.remove(&handle);
                         sockets.remove(handle);
                     }
-                    if removed_any && active_connections.is_empty() {
+
+                    // Pump active UDP sockets (SOCKS5 UDP ASSOCIATE).
+                    let mut udp_to_remove = Vec::new();
+                    for (&handle, udp) in active_udp.iter_mut() {
+                        if udp.inbound_tx.is_closed() {
+                            udp_to_remove.push(handle);
+                            continue;
+                        }
+                        let socket = sockets.get_mut::<UdpSocket>(handle);
+
+                        while socket.can_recv() && udp.inbound_tx.capacity() > 0 {
+                            match socket.recv() {
+                                Ok((data, meta)) => {
+                                    let src = match meta.endpoint.addr {
+                                        IpAddress::Ipv4(v4) => SocketAddr::new(
+                                            IpAddr::V4(Ipv4Addr::from(v4.octets())),
+                                            meta.endpoint.port,
+                                        ),
+                                        IpAddress::Ipv6(v6) => SocketAddr::new(
+                                            IpAddr::V6(Ipv6Addr::from(v6.octets())),
+                                            meta.endpoint.port,
+                                        ),
+                                    };
+                                    let _ = udp.inbound_tx.try_send((src, data.to_vec()));
+                                    made_progress = true;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+
+                        while socket.can_send() {
+                            match udp.outbound_rx.try_recv() {
+                                Ok((dst, payload)) => {
+                                    let ip = match dst.ip() {
+                                        IpAddr::V4(v4) => IpAddress::Ipv4(Ipv4Address::from_octets(v4.octets())),
+                                        IpAddr::V6(v6) => IpAddress::Ipv6(v6),
+                                    };
+                                    let _ = socket.send_slice(&payload, IpEndpoint::new(ip, dst.port()));
+                                    made_progress = true;
+                                }
+                                Err(mpsc::error::TryRecvError::Empty) => break,
+                                Err(mpsc::error::TryRecvError::Disconnected) => {
+                                    udp_to_remove.push(handle);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    let removed_udp = !udp_to_remove.is_empty();
+                    for handle in udp_to_remove {
+                        active_udp.remove(&handle);
+                        sockets.remove(handle);
+                    }
+                    if (removed_tcp || removed_udp) && active_connections.is_empty() && active_udp.is_empty() {
                         if active_connections.capacity() > 64 {
                             active_connections.shrink_to(16);
+                        }
+                        if active_udp.capacity() > 64 {
+                            active_udp.shrink_to(16);
                         }
                         trim_heap();
                     }
@@ -516,7 +645,7 @@ impl NetstackEngine {
                             }
                             cmd = cmd_rx.recv() => {
                                 match cmd {
-                                    Some(cmd) => accept_cmd(cmd, &mut iface, &mut sockets, &mut active_connections, &mut pending_dns),
+                                    Some(cmd) => accept_cmd(cmd, &mut iface, &mut sockets, &mut active_connections, &mut active_udp, &mut pending_dns),
                                     None => break, // Tunnel handle dropped (e.g., server rotation)
                                 }
                             }
@@ -535,7 +664,7 @@ impl NetstackEngine {
                             }
                             cmd = cmd_rx.recv() => {
                                 match cmd {
-                                    Some(cmd) => accept_cmd(cmd, &mut iface, &mut sockets, &mut active_connections, &mut pending_dns),
+                                    Some(cmd) => accept_cmd(cmd, &mut iface, &mut sockets, &mut active_connections, &mut active_udp, &mut pending_dns),
                                     None => break, // Tunnel handle dropped (e.g., server rotation)
                                 }
                             }
@@ -673,5 +802,42 @@ mod tests {
         assert!(!handle.should_try_ipv6_first(), "two consecutive failures should trip cooldown");
         handle.record_ipv6_success();
         assert!(handle.should_try_ipv6_first(), "success should clear cooldown");
+    }
+
+    #[tokio::test]
+    async fn udp_open_emits_ipv4_and_ipv6_datagrams_into_tunnel() {
+        let (_inbound_tx, inbound_rx) = mpsc::channel(16);
+        let (outbound_tx, mut outbound_rx) = mpsc::channel(16);
+        let handle = NetstackEngine::new("10.2.0.2/32", "10.2.0.1")
+            .unwrap()
+            .spawn(inbound_rx, outbound_tx);
+
+        let (udp_tx, _udp_rx) = handle.open_udp().await.expect("open_udp should succeed");
+
+        udp_tx
+            .send(("1.1.1.1:443".parse().unwrap(), b"quic-v4".to_vec()))
+            .await
+            .unwrap();
+        handle.wake.notify_one();
+        let pkt4 = tokio::time::timeout(Duration::from_secs(2), outbound_rx.recv())
+            .await
+            .expect("v4 UDP packet emitted")
+            .unwrap();
+        assert_eq!(pkt4[0] >> 4, 4, "IPv4 packet");
+        assert_eq!(pkt4[9], 17, "UDP protocol");
+        assert_eq!(&pkt4[16..20], &[1, 1, 1, 1]);
+
+        udp_tx
+            .send(("[2606:4700:4700::1111]:443".parse().unwrap(), b"quic-v6".to_vec()))
+            .await
+            .unwrap();
+        handle.wake.notify_one();
+        let pkt6 = tokio::time::timeout(Duration::from_secs(2), outbound_rx.recv())
+            .await
+            .expect("v6 UDP packet emitted")
+            .unwrap();
+        assert_eq!(pkt6[0] >> 4, 6, "IPv6 packet");
+        assert_eq!(pkt6[6], 17, "UDP next header");
+        assert_eq!(&pkt6[8..24], &Ipv6Addr::new(0x2a07, 0xb944, 0, 0, 0, 0, 2, 2).octets());
     }
 }
