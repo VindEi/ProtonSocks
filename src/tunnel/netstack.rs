@@ -122,10 +122,25 @@ impl NetstackHandle {
     /// Resolves `domain` through the tunnel's DNS server (never the host resolver, so no DNS leak).
     /// Tries an A record first, then falls back to AAAA for IPv6-only hosts.
     pub async fn resolve_host(&self, domain: &str) -> Result<IpAddr, String> {
-        match self.resolve_record(domain, false).await {
+        self.resolve_host_with_pref(domain, false).await
+    }
+
+    /// Resolves `domain` through the tunnel's DNS server, querying either AAAA or A first
+    /// and falling back to the other family if the preferred record is missing.
+    pub async fn resolve_host_with_pref(&self, domain: &str, prefer_ipv6: bool) -> Result<IpAddr, String> {
+        match self.resolve_record(domain, prefer_ipv6).await {
             Ok(ip) => Ok(ip),
-            Err(_) => self.resolve_record(domain, true).await,
+            Err(_) => self.resolve_record(domain, !prefer_ipv6).await,
         }
+    }
+
+    /// Queries both AAAA and A concurrently through the tunnel's DNS server for Happy Eyeballs.
+    pub async fn resolve_both(&self, domain: &str) -> (Option<IpAddr>, Option<IpAddr>) {
+        let (v6, v4) = tokio::join!(
+            self.resolve_record(domain, true),
+            self.resolve_record(domain, false),
+        );
+        (v6.ok(), v4.ok())
     }
 
     async fn resolve_record(&self, domain: &str, ipv6: bool) -> Result<IpAddr, String> {
@@ -189,9 +204,10 @@ impl NetstackEngine {
 
             let mut sockets = SocketSet::new(vec![]);
             let dns_servers = [IpAddress::Ipv4(self.dns_ip)];
-            let dns_handle = sockets.add(DnsSocket::new(&dns_servers, (0..16).map(|_| None).collect::<Vec<_>>()));
+            let dns_handle = sockets.add(DnsSocket::new(&dns_servers, (0..64).map(|_| None).collect::<Vec<_>>()));
             let mut pending_dns: Vec<(QueryHandle, oneshot::Sender<Result<IpAddr, String>>)> = Vec::new();
             struct ConnState {
+                local_port: u16,
                 client_rx: mpsc::Receiver<Vec<u8>>,
                 client_tx: mpsc::Sender<Vec<u8>>,
                 pending_tx: VecDeque<u8>,
@@ -225,8 +241,14 @@ impl NetstackEngine {
                         socket.set_timeout(Some(smoltcp::time::Duration::from_secs(60)));
                         socket.set_keep_alive(Some(smoltcp::time::Duration::from_secs(30)));
 
-                        let local_port = next_ephemeral_port;
-                        next_ephemeral_port = if next_ephemeral_port >= 65000 { 40000 } else { next_ephemeral_port + 1 };
+                        let mut local_port = next_ephemeral_port;
+                        for _ in 0..25000 {
+                            next_ephemeral_port = if next_ephemeral_port >= 65000 { 40000 } else { next_ephemeral_port + 1 };
+                            if !active_connections.values().any(|c| c.local_port == local_port) {
+                                break;
+                            }
+                            local_port = next_ephemeral_port;
+                        }
 
                         let (remote_ip, local_ip) = match target.ip() {
                             std::net::IpAddr::V4(v4) => {
@@ -253,6 +275,7 @@ impl NetstackEngine {
                         let handle = sockets.add(socket);
                         let (to_netstack_tx, to_netstack_rx) = mpsc::channel(16);
                         active_connections.insert(handle, ConnState {
+                            local_port,
                             client_rx: to_netstack_rx,
                             client_tx: client_data_tx,
                             pending_tx: VecDeque::new(),
@@ -370,6 +393,12 @@ impl NetstackEngine {
                         let dns_socket = sockets.get_mut::<DnsSocket>(dns_handle);
                         let mut i = 0;
                         while i < pending_dns.len() {
+                            if pending_dns[i].1.is_closed() {
+                                let (qh, _) = pending_dns.swap_remove(i);
+                                dns_socket.cancel_query(qh);
+                                made_progress = true;
+                                continue;
+                            }
                             match dns_socket.get_query_result(pending_dns[i].0) {
                                 Ok(addrs) => {
                                     let (_, reply) = pending_dns.swap_remove(i);
@@ -524,5 +553,34 @@ mod tests {
             .expect("channel open");
         assert_eq!(pkt[0] >> 4, 6, "IPv6 packet");
         assert_eq!(&pkt[8..24], &Ipv6Addr::new(0x2a07, 0xb944, 0, 0, 0, 0, 2, 2).octets(), "src is tunnel v6 addr");
+    }
+
+    #[tokio::test]
+    async fn resolve_both_emits_aaaa_and_a_queries_into_tunnel() {
+        let (_inbound_tx, inbound_rx) = mpsc::channel(16);
+        let (outbound_tx, mut outbound_rx) = mpsc::channel(16);
+        let handle = NetstackEngine::new("10.2.0.2/32", "10.2.0.1")
+            .unwrap()
+            .spawn(inbound_rx, outbound_tx);
+
+        let h = handle.clone();
+        tokio::spawn(async move {
+            let _ = h.resolve_both("dual.invalid").await;
+        });
+
+        let mut qtypes = Vec::new();
+        for _ in 0..2 {
+            let pkt = tokio::time::timeout(Duration::from_secs(2), outbound_rx.recv())
+                .await
+                .expect("DNS query should be emitted into tunnel")
+                .expect("channel open");
+            assert_eq!(&pkt[16..20], &[10, 2, 0, 1], "destined to tunnel DNS");
+            assert_eq!(u16::from_be_bytes([pkt[22], pkt[23]]), 53, "port 53");
+            // DNS QTYPE sits 4 bytes before end of question section (QTYPE u16 + QCLASS u16).
+            let n = pkt.len();
+            qtypes.push(u16::from_be_bytes([pkt[n - 4], pkt[n - 3]]));
+        }
+        qtypes.sort_unstable();
+        assert_eq!(qtypes, vec![1, 28], "expected both A (1) and AAAA (28) queries");
     }
 }

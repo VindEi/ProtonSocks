@@ -477,6 +477,8 @@ impl MenuPrompts {
                         .expires_in
                         .and_then(|s| u64::try_from(s).ok())
                         .map(|s| now + s);
+                    // Persist single-use rotated refresh token immediately before server lookup.
+                    let _ = acc.save(&self.config_dir);
                 }
                 Err(e) => {
                     println!("{}", format!("Session refresh failed: {}", e).red());
@@ -618,6 +620,7 @@ impl MenuPrompts {
             "Change Base Port",
             "Toggle Bind Address",
             "Set / Change SOCKS5 Credentials",
+            "IP Version Preference (Happy Eyeballs / IPv6 / IPv4)",
             "Set Auto-Best Metric (Ping vs Speed)",
             "Set Optimization Interval (Hours)",
             "Back",
@@ -653,6 +656,22 @@ impl MenuPrompts {
             settings.auth_required = true;
             settings.auth_username = Text::new("SOCKS5 Username:").prompt().unwrap_or_default();
             settings.auth_password = Text::new("SOCKS5 Password:").prompt().unwrap_or_default();
+        } else if sel.starts_with("IP Version Preference") {
+            let modes = vec![
+                "Happy Eyeballs (Prefer IPv6, auto-fallback to IPv4 after 250ms)",
+                "IPv6 First (Query AAAA first, fall back to A)",
+                "IPv4 First (Query A first, fall back to AAAA)",
+            ];
+            let prompt = format!("Select IP preference (current: {}):", settings.ip_preference);
+            if let Ok(choice) = Select::new(&prompt, modes).prompt() {
+                settings.ip_preference = if choice.starts_with("Happy Eyeballs") {
+                    "happy_eyeballs".to_string()
+                } else if choice.starts_with("IPv6") {
+                    "ipv6".to_string()
+                } else {
+                    "ipv4".to_string()
+                };
+            }
         } else if sel.starts_with("Set Auto-Best Metric") {
             self.flow_set_auto_best(settings).await;
             return;

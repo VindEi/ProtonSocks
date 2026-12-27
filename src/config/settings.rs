@@ -2,6 +2,10 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+fn default_ip_preference() -> String {
+    "happy_eyeballs".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DaemonSettings {
     pub base_port: u16,
@@ -12,6 +16,9 @@ pub struct DaemonSettings {
     pub benchmark_interval_hours: u64,
     pub auto_best_metric: String, // "ping" or "speed"
     pub best_account_id: Option<String>,
+    /// Outbound IP preference for domain lookups: "happy_eyeballs", "ipv6", or "ipv4".
+    #[serde(default = "default_ip_preference")]
+    pub ip_preference: String,
 }
 
 impl Default for DaemonSettings {
@@ -25,6 +32,7 @@ impl Default for DaemonSettings {
             benchmark_interval_hours: 4,
             auto_best_metric: "ping".to_string(),
             best_account_id: None,
+            ip_preference: default_ip_preference(),
         }
     }
 }
@@ -80,9 +88,16 @@ impl DaemonSettings {
     pub fn save(&self, config_dir: &Path) -> std::io::Result<()> {
         fs::create_dir_all(config_dir)?;
         let config_file = config_dir.join("config.json");
+        let tmp_file = config_dir.join("config.json.tmp");
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        fs::write(config_file, json)
+        fs::write(&tmp_file, json)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp_file, fs::Permissions::from_mode(0o600));
+        }
+        fs::rename(&tmp_file, &config_file)
     }
 
     pub fn is_open_interface(&self) -> bool {

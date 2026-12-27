@@ -148,6 +148,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 settings.bind_address.clone(),
                 auth_policy,
                 router.clone(),
+                settings.ip_preference.clone(),
             );
 
             // Bind base port 25000 (Auto-Best gateway)

@@ -7,15 +7,33 @@ fn test_settings_save_and_load() {
     let config_dir = dir.path();
 
     let mut settings = DaemonSettings::default();
+    assert_eq!(settings.ip_preference, "happy_eyeballs");
     settings.base_port = 26000;
     settings.bind_address = "127.0.0.1".to_string();
     settings.auto_best_metric = "speed".to_string();
+    settings.ip_preference = "ipv6".to_string();
     settings.save(config_dir).unwrap();
 
     let loaded = DaemonSettings::load_or_default(config_dir);
     assert_eq!(loaded.base_port, 26000);
     assert_eq!(loaded.bind_address, "127.0.0.1");
     assert_eq!(loaded.auto_best_metric, "speed");
+    assert_eq!(loaded.ip_preference, "ipv6");
+
+    // Legacy config.json without ip_preference must default to happy_eyeballs.
+    let legacy = r#"{
+        "base_port": 25000,
+        "bind_address": "127.0.0.1",
+        "auth_required": false,
+        "auth_username": "",
+        "auth_password": "",
+        "benchmark_interval_hours": 4,
+        "auto_best_metric": "ping",
+        "best_account_id": null
+    }"#;
+    std::fs::write(config_dir.join("config.json"), legacy).unwrap();
+    let legacy_loaded = DaemonSettings::load_or_default(config_dir);
+    assert_eq!(legacy_loaded.ip_preference, "happy_eyeballs");
 }
 
 #[test]

@@ -52,11 +52,12 @@ impl MenuViews {
     pub fn render_dashboard(settings: &DaemonSettings, accounts: &[AccountConfig]) {
         println!("\n{}", "=== [ PROTONSOCKS DASHBOARD ] ===".green().bold());
         println!(
-            "Bind Address: {} | Base Port (Auto-Best): {} | Metric: {} | Auth Enforced: {}",
+            "Bind: {} | Base Port: {} | Metric: {} | IP Mode: {} | Auth: {}",
             settings.bind_address.yellow(),
             settings.base_port.to_string().yellow(),
             settings.auto_best_metric.yellow(),
-            if settings.auth_required { "YES (Active)".green().bold() } else { "NO (Localhost)".white() }
+            settings.ip_preference.cyan(),
+            if settings.auth_required { "YES".green().bold() } else { "NO (Localhost)".white() }
         );
 
         if accounts.is_empty() {

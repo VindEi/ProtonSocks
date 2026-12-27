@@ -168,6 +168,10 @@ impl DaemonScheduler {
                         .expires_in
                         .and_then(|s| u64::try_from(s).ok())
                         .map(|s| now + s);
+                    // Proton refresh tokens are single-use: persist immediately so a later failure cannot brick the session.
+                    if let Err(e) = acc.save(config_dir) {
+                        eprintln!("[Health] Failed to persist refreshed token for {}: {}", acc.id, e);
+                    }
                 }
                 Err(e) => {
                     eprintln!("[Health] Token refresh failed before rotating {}: {}", acc.id, e);

@@ -59,11 +59,19 @@ impl AccountConfig {
             .map_err(|e| format!("Failed to create accounts dir: {}", e))?;
 
         let file_path = accounts_dir.join(format!("{}.json", self.id));
+        let tmp_path = accounts_dir.join(format!("{}.json.tmp", self.id));
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| format!("Failed to serialize account {}: {}", self.id, e))?;
 
-        fs::write(&file_path, json)
-            .map_err(|e| format!("Failed to write {}: {}", file_path.display(), e))?;
+        fs::write(&tmp_path, json)
+            .map_err(|e| format!("Failed to write {}: {}", tmp_path.display(), e))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+        }
+        fs::rename(&tmp_path, &file_path)
+            .map_err(|e| format!("Failed to replace {}: {}", file_path.display(), e))?;
 
         Ok(file_path)
     }
