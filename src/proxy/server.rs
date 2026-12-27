@@ -48,6 +48,7 @@ impl Socks5Server {
             loop {
                 match listener.accept().await {
                     Ok((stream, _client_addr)) => {
+                        let _ = stream.set_nodelay(true);
                         let r = router.clone();
                         let a = auth_policy.clone();
                         let pref = ip_preference.clone();
@@ -90,19 +91,30 @@ impl Socks5Server {
 
     /// RFC 8305 Happy Eyeballs: give IPv6 a 250 ms head-start; if it hasn't connected yet
     /// (or fails early), race IPv4 alongside it and abort whichever loses immediately.
+    /// If IPv6 fails twice in a row on an IPv4-only server, skip the 250 ms wait for 5 minutes.
     async fn connect_happy_eyeballs(
         netstack: &NetstackHandle,
         v6: IpAddr,
         v4: IpAddr,
         port: u16,
     ) -> Result<(mpsc::Sender<Vec<u8>>, mpsc::Receiver<Vec<u8>>), (u8, io::Error)> {
+        if !netstack.should_try_ipv6_first() {
+            return Self::connect_single(netstack, SocketAddr::new(v4, port)).await;
+        }
+
         let winner = {
             let v6_fut = Self::connect_single(netstack, SocketAddr::new(v6, port));
             tokio::pin!(v6_fut);
 
             match tokio::time::timeout(HAPPY_EYEBALLS_DELAY, &mut v6_fut).await {
-                Ok(Ok(conn)) => return Ok(conn),
-                Ok(Err(_)) => return Self::connect_single(netstack, SocketAddr::new(v4, port)).await,
+                Ok(Ok(conn)) => {
+                    netstack.record_ipv6_success();
+                    return Ok(conn);
+                }
+                Ok(Err(_)) => {
+                    netstack.record_ipv6_failure();
+                    return Self::connect_single(netstack, SocketAddr::new(v4, port)).await;
+                }
                 Err(_) => {}
             }
 
@@ -111,12 +123,27 @@ impl Socks5Server {
 
             tokio::select! {
                 res = &mut v6_fut => match res {
-                    Ok(conn) => Ok(conn),
-                    Err(_) => v4_fut.await,
+                    Ok(conn) => {
+                        netstack.record_ipv6_success();
+                        Ok(conn)
+                    }
+                    Err(_) => {
+                        netstack.record_ipv6_failure();
+                        v4_fut.await
+                    }
                 },
                 res = &mut v4_fut => match res {
-                    Ok(conn) => Ok(conn),
-                    Err(_) => v6_fut.await,
+                    Ok(conn) => {
+                        netstack.record_ipv6_failure();
+                        Ok(conn)
+                    }
+                    Err(_) => {
+                        let r = v6_fut.await;
+                        if r.is_ok() {
+                            netstack.record_ipv6_success();
+                        }
+                        r
+                    }
                 },
             }
         };

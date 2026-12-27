@@ -6,9 +6,24 @@ use smoltcp::time::Instant;
 use smoltcp::wire::{DnsQueryType, HardwareAddress, IpAddress, IpCidr, Ipv4Address, Ipv4Cidr, Ipv6Address, Ipv6Cidr};
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant as StdInstant};
 use tokio::sync::{mpsc, oneshot, Notify};
+
+const DNS_CACHE_MAX_ENTRIES: usize = 256;
+const DNS_CACHE_TTL: Duration = Duration::from_secs(120);
+const IPV6_COOLDOWN: Duration = Duration::from_secs(300);
+
+struct DnsCacheEntry {
+    ip: Option<IpAddr>,
+    expires: StdInstant,
+}
+
+#[derive(Default)]
+struct Ipv6Health {
+    consecutive_failures: u8,
+    skip_until: Option<StdInstant>,
+}
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn trim_heap() {
@@ -100,9 +115,33 @@ pub enum NetstackCommand {
 pub struct NetstackHandle {
     cmd_tx: mpsc::Sender<NetstackCommand>,
     pub wake: Arc<Notify>,
+    dns_cache: Arc<Mutex<HashMap<(String, bool), DnsCacheEntry>>>,
+    ipv6_health: Arc<Mutex<Ipv6Health>>,
 }
 
 impl NetstackHandle {
+    pub fn should_try_ipv6_first(&self) -> bool {
+        let h = self.ipv6_health.lock().unwrap();
+        match h.skip_until {
+            Some(until) => StdInstant::now() >= until,
+            None => true,
+        }
+    }
+
+    pub fn record_ipv6_success(&self) {
+        let mut h = self.ipv6_health.lock().unwrap();
+        h.consecutive_failures = 0;
+        h.skip_until = None;
+    }
+
+    pub fn record_ipv6_failure(&self) {
+        let mut h = self.ipv6_health.lock().unwrap();
+        h.consecutive_failures = h.consecutive_failures.saturating_add(1);
+        if h.consecutive_failures >= 2 {
+            h.skip_until = Some(StdInstant::now() + IPV6_COOLDOWN);
+        }
+    }
+
     pub async fn connect_stream(
         &self,
         target: SocketAddr,
@@ -144,6 +183,16 @@ impl NetstackHandle {
     }
 
     async fn resolve_record(&self, domain: &str, ipv6: bool) -> Result<IpAddr, String> {
+        let key = (domain.to_ascii_lowercase(), ipv6);
+        {
+            let cache = self.dns_cache.lock().unwrap();
+            if let Some(entry) = cache.get(&key) {
+                if StdInstant::now() < entry.expires {
+                    return entry.ip.ok_or_else(|| "Cached DNS miss".to_string());
+                }
+            }
+        }
+
         let (reply_tx, reply_rx) = oneshot::channel();
         self.cmd_tx.send(NetstackCommand::Resolve {
             domain: domain.to_string(),
@@ -152,7 +201,25 @@ impl NetstackHandle {
         }).await.map_err(|e| format!("Netstack loop closed: {}", e))?;
         self.wake.notify_one();
 
-        reply_rx.await.map_err(|e| format!("Netstack dropped DNS response: {}", e))?
+        let res = reply_rx
+            .await
+            .map_err(|e| format!("Netstack dropped DNS response: {}", e))?;
+
+        {
+            let mut cache = self.dns_cache.lock().unwrap();
+            if cache.len() >= DNS_CACHE_MAX_ENTRIES {
+                let now = StdInstant::now();
+                cache.retain(|_, v| v.expires > now);
+                if cache.len() >= DNS_CACHE_MAX_ENTRIES {
+                    cache.clear();
+                }
+            }
+            // Cache hits for 120s and negative misses for 30s to avoid repeated tunnel RTTs.
+            let ttl = if res.is_ok() { DNS_CACHE_TTL } else { Duration::from_secs(30) };
+            cache.insert(key, DnsCacheEntry { ip: res.as_ref().ok().copied(), expires: StdInstant::now() + ttl });
+        }
+
+        res
     }
 }
 
@@ -238,6 +305,8 @@ impl NetstackEngine {
                         let rx_buf = TcpSocketBuffer::new(vec![0; 262_144]);
                         let tx_buf = TcpSocketBuffer::new(vec![0; 65_536]);
                         let mut socket = TcpSocket::new(rx_buf, tx_buf);
+                        socket.set_nagle_enabled(false);
+                        socket.set_ack_delay(None);
                         socket.set_timeout(Some(smoltcp::time::Duration::from_secs(60)));
                         socket.set_keep_alive(Some(smoltcp::time::Duration::from_secs(30)));
 
@@ -477,7 +546,12 @@ impl NetstackEngine {
             }
         });
 
-        NetstackHandle { cmd_tx, wake }
+        NetstackHandle {
+            cmd_tx,
+            wake,
+            dns_cache: Arc::new(Mutex::new(HashMap::new())),
+            ipv6_health: Arc::new(Mutex::new(Ipv6Health::default())),
+        }
     }
 }
 
@@ -582,5 +656,22 @@ mod tests {
         }
         qtypes.sort_unstable();
         assert_eq!(qtypes, vec![1, 28], "expected both A (1) and AAAA (28) queries");
+    }
+
+    #[tokio::test]
+    async fn ipv6_cooldown_skips_after_two_failures_and_resets_on_success() {
+        let (_inbound_tx, inbound_rx) = mpsc::channel(4);
+        let (outbound_tx, _outbound_rx) = mpsc::channel(4);
+        let handle = NetstackEngine::new("10.2.0.2/32", "10.2.0.1")
+            .unwrap()
+            .spawn(inbound_rx, outbound_tx);
+
+        assert!(handle.should_try_ipv6_first());
+        handle.record_ipv6_failure();
+        assert!(handle.should_try_ipv6_first(), "single failure should not trip cooldown");
+        handle.record_ipv6_failure();
+        assert!(!handle.should_try_ipv6_first(), "two consecutive failures should trip cooldown");
+        handle.record_ipv6_success();
+        assert!(handle.should_try_ipv6_first(), "success should clear cooldown");
     }
 }

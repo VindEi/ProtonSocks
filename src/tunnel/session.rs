@@ -47,7 +47,7 @@ impl WireguardSession {
             None,
         );
 
-        let tunn = Arc::new(tokio::sync::Mutex::new(tunn));
+        let tunn = Arc::new(std::sync::Mutex::new(tunn));
 
         let endpoint_addr: SocketAddr = self.config.server_endpoint.parse()
             .map_err(|e| format!("Invalid server endpoint {}: {}", self.config.server_endpoint, e))?;
@@ -61,10 +61,15 @@ impl WireguardSession {
         // Initial handshake trigger
         {
             let mut buf = [0u8; 2048];
-            let mut t = tunn.lock().await;
-            let res = t.format_handshake_initiation(&mut buf, false);
-            if let TunnResult::WriteToNetwork(packet) = res {
-                let _ = udp_socket.send(packet).await;
+            let init_pkt = {
+                let mut t = tunn.lock().unwrap();
+                match t.format_handshake_initiation(&mut buf, false) {
+                    TunnResult::WriteToNetwork(packet) => Some(packet.to_vec()),
+                    _ => None,
+                }
+            };
+            if let Some(pkt) = init_pkt {
+                let _ = udp_socket.send(&pkt).await;
             }
         }
 
@@ -80,10 +85,15 @@ impl WireguardSession {
             loop {
                 tokio::select! {
                     _ = interval.tick() => {
-                        let mut t = tunn_timer.lock().await;
-                        let res = t.update_timers(&mut buf);
-                        if let TunnResult::WriteToNetwork(packet) = res {
-                            let _ = udp_timer.send(packet).await;
+                        let pkt = {
+                            let mut t = tunn_timer.lock().unwrap();
+                            match t.update_timers(&mut buf) {
+                                TunnResult::WriteToNetwork(packet) => Some(packet.to_vec()),
+                                _ => None,
+                            }
+                        };
+                        if let Some(p) = pkt {
+                            let _ = udp_timer.send(&p).await;
                         }
                     }
                     _ = timer_shutdown.changed() => break,
@@ -97,10 +107,16 @@ impl WireguardSession {
         tokio::spawn(async move {
             let mut send_buf = [0u8; 4096];
             while let Some(ip_packet) = outbound_ip_rx.recv().await {
-                let mut t = tunn_encap.lock().await;
-                let res = t.encapsulate(&ip_packet, &mut send_buf);
-                if let TunnResult::WriteToNetwork(packet) = res {
-                    let _ = udp_encap.send(packet).await;
+                // Release the boringtun lock before awaiting UDP I/O so RX never stalls TX.
+                let pkt = {
+                    let mut t = tunn_encap.lock().unwrap();
+                    match t.encapsulate(&ip_packet, &mut send_buf) {
+                        TunnResult::WriteToNetwork(packet) => Some(packet.to_vec()),
+                        _ => None,
+                    }
+                };
+                if let Some(p) = pkt {
+                    let _ = udp_encap.send(&p).await;
                 }
             }
             // Netstack exited (tunnel rotated/closed): stop timer and recv loops.
@@ -110,6 +126,11 @@ impl WireguardSession {
         // Main loop: receive UDP packets -> decapsulate -> send plain IP packet to channel
         let mut recv_udp_buf = [0u8; 4096];
         let mut decaps_buf = [0u8; 4096];
+        enum DecapAction {
+            Network(Vec<Vec<u8>>),
+            Tunnel(Vec<u8>),
+            None,
+        }
         loop {
             let recv_res = tokio::select! {
                 res = udp_socket.recv(&mut recv_udp_buf) => res,
@@ -117,31 +138,41 @@ impl WireguardSession {
             };
             match recv_res {
                 Ok(n) => {
-                    let mut t = tunn.lock().await;
-                    let res = t.decapsulate(None, &recv_udp_buf[..n], &mut decaps_buf);
-                    match res {
-                        TunnResult::WriteToNetwork(packet) => {
-                            let _ = udp_socket.send(packet).await;
-                            // Flush any queued packets boringtun released after handshake completion.
-                            loop {
-                                match t.decapsulate(None, &[], &mut decaps_buf) {
-                                    TunnResult::WriteToNetwork(p) => {
-                                        let _ = udp_socket.send(p).await;
+                    let action = {
+                        let mut t = tunn.lock().unwrap();
+                        match t.decapsulate(None, &recv_udp_buf[..n], &mut decaps_buf) {
+                            TunnResult::WriteToNetwork(packet) => {
+                                let mut out = vec![packet.to_vec()];
+                                // Flush any queued packets boringtun released after handshake completion.
+                                loop {
+                                    match t.decapsulate(None, &[], &mut decaps_buf) {
+                                        TunnResult::WriteToNetwork(p) => out.push(p.to_vec()),
+                                        _ => break,
                                     }
-                                    _ => break,
                                 }
+                                DecapAction::Network(out)
+                            }
+                            TunnResult::WriteToTunnelV4(packet, _)
+                            | TunnResult::WriteToTunnelV6(packet, _) => {
+                                DecapAction::Tunnel(packet.to_vec())
+                            }
+                            TunnResult::Err(e) => {
+                                eprintln!("[WireGuard] Decapsulate error: {:?}", e);
+                                DecapAction::None
+                            }
+                            _ => DecapAction::None,
+                        }
+                    };
+                    match action {
+                        DecapAction::Network(pkts) => {
+                            for p in pkts {
+                                let _ = udp_socket.send(&p).await;
                             }
                         }
-                        TunnResult::WriteToTunnelV4(packet, _) => {
-                            let _ = inbound_ip_tx.send(packet.to_vec()).await;
+                        DecapAction::Tunnel(pkt) => {
+                            let _ = inbound_ip_tx.send(pkt).await;
                         }
-                        TunnResult::WriteToTunnelV6(packet, _) => {
-                            let _ = inbound_ip_tx.send(packet.to_vec()).await;
-                        }
-                        TunnResult::Err(e) => {
-                            eprintln!("[WireGuard] Decapsulate error: {:?}", e);
-                        }
-                        _ => {}
+                        DecapAction::None => {}
                     }
                 }
                 Err(_e) => {
